@@ -60,8 +60,17 @@ def _environment_mismatch(health: dict, options: dict) -> str | None:
     if health.get("blind"):
         return "it renders synthetic pixels (--blind)"
     for key, want in (("dataset", options["dataset"]), ("split", options["split"]),
-                      ("interface_variant", options["interface"])):
+                      ("interface_variant", options["interface"]),
+                      ("backend", options.get("backend", "habitat"))):
+        # Older mesh services do not advertise a backend.
+        if key == "backend" and key not in health and want == "habitat":
+            continue
         if health.get(key) != want:
+            return "{} is {!r}, this experiment needs {!r}".format(key, health.get(key), want)
+    for key in ("scene_root", "scene_dataset_config"):
+        want = options.get(key)
+        want = str(Path(want).resolve()) if want else None
+        if (key in health or options.get("backend") == "habitat_gs") and health.get(key) != want:
             return "{} is {!r}, this experiment needs {!r}".format(key, health.get(key), want)
     served = health.get("config") or {}
     for key, want in options["config"].items():

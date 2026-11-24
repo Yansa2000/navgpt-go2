@@ -6,6 +6,8 @@ import json
 import math
 from pathlib import Path
 
+from .scenes import navmesh_path, validate_scene_backend, validate_scene_options
+
 
 RXR_LANGUAGES = ("en-US", "en-IN", "hi-IN", "te-IN")
 RXR_ROLES = ("guide", "follower")
@@ -102,6 +104,9 @@ def load_episode_set(data_root=None, split="val_unseen", dataset="r2r",
             if not scene or Path(scene).is_absolute() or ".." in Path(scene).parts:
                 raise ValueError("Expected a scene_id relative to scene_root: {!r}".format(scene))
             ep["scene_id"] = scene
+            if ep.get("task"):
+                from .task_scoring import validate_task
+                validate_task(ep["task"])
             episodes.append(ep)
     if not episodes:
         raise ValueError("No episodes match the selected dataset/languages/roles")
@@ -132,33 +137,37 @@ def load_episode_set(data_root=None, split="val_unseen", dataset="r2r",
         "dataset": dataset, "split": split, "languages": language_list, "roles": role_list,
         "episode_count": len(episodes), "gt_covered": covered,
         "episode_sources": [str(p.resolve()) for p in episode_paths],
-        "gt_sources": [str(p.resolve()) for p in gt_paths],
+        "gt_sources": [str(p.resolve()) for p in gt_paths if p.is_file()],
         "dataset_fingerprint": fingerprint,
     }
 
 
 def check_dataset(dataset, data_root, scene_root, split="val_unseen", episodes_file=None,
-                  gt_split=None, gt_file=None, languages=None, roles=None):
+                  gt_split=None, gt_file=None, languages=None, roles=None,
+                  backend="habitat", scene_dataset_config=None, require_dense_gt=True):
     """Check episodes, dense GT and scene files without starting Habitat.
 
     Returns the dataset summary (counts, sources, fingerprint); raises ValueError
     with the first problem found.
     """
+    validate_scene_options(backend, scene_dataset_config)
     result = load_episode_set(data_root, split, dataset, episodes_file=episodes_file,
                               gt_file=gt_file, gt_split=gt_split,
                               languages=languages, roles=roles)
-    if result["gt_covered"] != result["episode_count"]:
+    if require_dense_gt and result["gt_covered"] != result["episode_count"]:
         raise ValueError("Dense GT covers {}/{} episodes".format(
             result["gt_covered"], result["episode_count"]))
     if any(not ep.get("goals") for ep in result["episodes"]):
         raise ValueError("Local evaluation requires goal annotations; use a validation split")
     missing = []
     for scene in sorted({ep["scene_id"] for ep in result["episodes"]}):
+        validate_scene_backend(scene, backend)
         mesh = Path(scene_root) / scene
-        for path in (mesh, mesh.with_suffix(".navmesh")):
+        for path in (mesh, navmesh_path(mesh)):
             if not path.is_file():
                 missing.append(str(path))
     if missing:
         raise ValueError("Missing {} scene files; first paths: {}".format(
             len(missing), ", ".join(missing[:5])))
-    return {k: v for k, v in result.items() if k not in ("episodes", "ground_truth")}
+    return {**{k: v for k, v in result.items() if k not in ("episodes", "ground_truth")},
+            "require_dense_gt": require_dense_gt}

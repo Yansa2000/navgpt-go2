@@ -93,6 +93,12 @@ class Handler(BaseHTTPRequestHandler):
         self._send({"error": "not found: " + self.path}, 404)
 
     def do_POST(self):
+        from navgpt.timing import trace_context, Span
+        with trace_context(self.headers.get("X-NavGPT-Trace-Id"), self.headers.get("X-NavGPT-Parent-Span-Id")):
+            with Span("environment.server", self.path.split("?", 1)[0]):
+                self._do_POST()
+
+    def _do_POST(self):
         path = self.path.rstrip("/")
         body = self._body()
         try:
@@ -170,6 +176,7 @@ def _reset(env, inputs):
         "geodesic_distance": meta["geodesic_distance"],
         "dataset": meta.get("dataset"), "language": meta.get("language"),
         "instruction_id": meta.get("instruction_id"), "annotation_role": meta.get("annotation_role"),
+        "task_type": meta.get("task_type", "navigation"),
     }
 
 
@@ -304,7 +311,8 @@ VERBS = {
 
 
 def serve(*, dataset, split, data_root, scene_root, episodes_file, gt_split, gt_file,
-          languages, roles, host, port, config, blind=False, verbose=False):
+          languages, roles, host, port, config, blind=False, verbose=False,
+          backend="habitat", scene_dataset_config=None):
     """Load the episode set and serve it until interrupted. Arguments come from
     ``Settings.environment_options()``; see ``navgpt/environment/__main__.py``."""
     global ENV
@@ -316,6 +324,8 @@ def serve(*, dataset, split, data_root, scene_root, episodes_file, gt_split, gt_
         dataset=dataset, languages=languages, roles=roles,
         data_root=data_root,
         scene_root=scene_root,
+        backend=backend,
+        scene_dataset_config=scene_dataset_config,
         split=split,
         episodes_file=episodes_file,
         gt_file=gt_file,

@@ -1,8 +1,8 @@
-"""R2R-CE / RxR-CE environment on habitat-sim 0.1.7 — no habitat-lab.
+"""R2R-CE / RxR-CE environment on Habitat-Sim or Habitat-GS — no habitat-lab.
 
 Episode loading, the discrete VLN-CE action space, and the metric suite,
-implemented directly against ``habitat_sim``. Runs in the Habitat
-environment (Python 3.8, habitat_sim 0.1.7) and imports nothing outside the
+implemented directly against ``habitat_sim``. Runs in a Habitat
+environment (legacy habitat_sim 0.1.7 or Habitat-GS) and imports nothing outside the
 standard library except numpy, quaternion, Pillow and habitat_sim.
 
 Task caliber is the VLN-CE paper default (habitat-lab 0.1.7 defaults), so
@@ -43,8 +43,11 @@ from pathlib import Path
 import numpy as np
 
 from .datasets import load_episode_set
+from .scenes import (is_gaussian_scene, navmesh_path, validate_scene_backend,
+                     validate_scene_options)
 
 log = logging.getLogger("navgpt.environment.r2r")
+from navgpt.timing import Span, timed
 
 
 def on_sim_thread(method):
@@ -61,7 +64,11 @@ def on_sim_thread(method):
     """
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
-        return self._submit(method, self, *args, **kwargs)
+        name = method.__name__
+        category = ("environment.action" if name in ("step", "step_hightolow", "teleport", "move", "navigate_relative", "retrace_to", "retrace_path")
+                    else "environment.map_path" if any(s in name for s in ("map", "retrace", "place", "path", "clearance"))
+                    else "environment.observe" if name.startswith("observe") else "environment.operation")
+        return self._submit(timed(category, name)(method), self, *args, **kwargs)
 
     return wrapper
 
@@ -362,6 +369,7 @@ def _place_route(graph, start_id, goal_id):
 # ── minimal PNG encoder (stdlib only) ──
 
 
+@timed("image.encode", "png")
 def _encode_png(rgb):
     """Encode an HxWx3 uint8 array as PNG using zlib + struct only."""
     arr = np.ascontiguousarray(rgb, dtype=np.uint8)
@@ -634,6 +642,8 @@ class R2RCEEnv:
         dataset="r2r",
         languages=None,
         roles=None,
+        backend="habitat",
+        scene_dataset_config=None,
     ):
         """Two ways to source episodes:
 
@@ -654,6 +664,10 @@ class R2RCEEnv:
                 "need either data_root (+ split) or episodes_file "
                 "(see configs/paths.example.yaml)"
             )
+        validate_scene_options(backend, scene_dataset_config)
+        self.backend = backend
+        self.scene_dataset_config = (str(Path(scene_dataset_config).resolve())
+                                     if scene_dataset_config else None)
         self.dataset = dataset
         self.languages = languages
         self.roles = roles
@@ -728,14 +742,18 @@ class R2RCEEnv:
         if getattr(self._tls, "on_sim_thread", False):
             return fn(*args, **kwargs)
 
+        import contextvars
+        context = contextvars.copy_context()
+        queue = Span("environment.queue", getattr(fn, "__name__", "operation"))
         def wrapped():
+            queue.finish()
             self._tls.on_sim_thread = True
             try:
                 return fn(*args, **kwargs)
             finally:
                 self._tls.on_sim_thread = False
 
-        return self._executor.submit(wrapped).result()
+        return self._executor.submit(context.run, wrapped).result()
 
     def set_split(self, split):
         """Load official R2R or role/language-filtered RxR data atomically."""
@@ -757,7 +775,8 @@ class R2RCEEnv:
             log.info("dataset=%s split=%s episodes=%d gt=%d/%d", self.dataset, split,
                      len(self._episodes), self._gt_coverage, len(self._episodes))
             if self._gt_coverage < len(self._episodes):
-                log.warning("Incomplete dense GT: benchmark evaluation will refuse this dataset")
+                log.warning("Incomplete dense GT: nDTW/sDTW unavailable for uncovered episodes; "
+                            "dense-GT-required runs will refuse this dataset")
             return dict(loaded)
 
     @property
@@ -778,7 +797,7 @@ class R2RCEEnv:
     # ── simulator ──
 
     def _scene_file(self, ep):
-        # scene_id is "mp3d/<scan>/<scan>.glb", joined against the scene root
+        # Relative mesh or GS asset path, joined against the scene root.
         return os.path.join(self.scene_root, str(ep["scene_id"]))
 
     def _open_scene(self, scene_path):
@@ -788,34 +807,69 @@ class R2RCEEnv:
         if scene_path == self._scene_path and (self._pathfinder or self._sim):
             return
 
+        validate_scene_backend(scene_path, self.backend)
+        gaussian = is_gaussian_scene(scene_path)
+        if self.backend == "habitat_gs" and not self.blind:
+            if not hasattr(habitat_sim.SimulatorConfiguration, "gaussian_time"):
+                raise RuntimeError("environment.backend is habitat_gs but the imported habitat_sim "
+                                   "has no GS support; select a Habitat-GS python.environment")
         self._close_scene()
-        navmesh = os.path.splitext(scene_path)[0] + ".navmesh"
+        navmesh = str(navmesh_path(scene_path))
+        if gaussian and not os.path.isfile(navmesh):
+            raise FileNotFoundError("GS scenes require a prebuilt navmesh: " + navmesh)
 
         if self.blind:
             if not os.path.isfile(navmesh):
                 raise FileNotFoundError("navmesh missing (blind mode needs it): " + navmesh)
             pf = habitat_sim.PathFinder()
-            pf.load_nav_mesh(navmesh)
-            if not pf.is_loaded:
+            loaded = pf.load_nav_mesh(navmesh)
+            if loaded is False or not pf.is_loaded:
                 raise RuntimeError("failed to load navmesh: " + navmesh)
             self._pathfinder = pf
             self._scene_path = scene_path
             return
 
         cfg = self.config
+        transform = None
+        if cfg.get("gaussian_transform"):
+            if not gaussian or self.backend != "habitat_gs":
+                raise ValueError("gaussian_transform requires a Habitat-GS Gaussian scene")
+            from .scenes import load_gaussian_transform
+            transform = load_gaussian_transform(cfg["gaussian_transform"])
         sim_cfg = habitat_sim.SimulatorConfiguration()
         sim_cfg.scene_id = scene_path
+        render_scale = float(np.cbrt(np.linalg.det(transform[:3, :3]))) if transform is not None else 1.0
+        if self.scene_dataset_config:
+            sim_cfg.scene_dataset_config_file = self.scene_dataset_config
+        if self.backend == "habitat_gs":
+            # Use the supplied navigation surface; a GS asset has no triangle
+            # collision mesh from which Habitat could rebuild it.
+            sim_cfg.navmesh_settings = None
+            sim_cfg.gaussian_auto_play = False
         sim_cfg.gpu_device_id = int(os.environ.get("NAVGPT_GPU_DEVICE_ID", "0"))
         sim_cfg.allow_sliding = bool(cfg["allow_sliding"])
 
         # ── the agent's own forward camera (fixed: the `planner_basic` baseline
         # must stay comparable) ──
-        rgb = habitat_sim.SensorSpec()
+        def camera_spec(sensor_type, size, hfov):
+            modern = hasattr(habitat_sim, "CameraSensorSpec")
+            spec = (habitat_sim.CameraSensorSpec() if modern else habitat_sim.SensorSpec())
+            spec.sensor_type = sensor_type
+            spec.resolution = [int(size), int(size)]
+            spec.position = [0.0, float(cfg["camera_height"]) / render_scale, 0.0]
+            if modern:
+                spec.hfov = float(hfov)
+                if render_scale != 1.0:
+                    spec.near /= render_scale
+                    spec.far /= render_scale
+                if sensor_type == habitat_sim.SensorType.DEPTH:
+                    spec.channels = 1
+            else:
+                spec.parameters["hfov"] = str(hfov)
+            return spec
+
+        rgb = camera_spec(habitat_sim.SensorType.COLOR, cfg["rgb_size"], cfg["hfov"])
         rgb.uuid = "rgb"
-        rgb.sensor_type = habitat_sim.SensorType.COLOR
-        rgb.resolution = [int(cfg["rgb_size"]), int(cfg["rgb_size"])]
-        rgb.position = [0.0, float(cfg["camera_height"]), 0.0]
-        rgb.parameters["hfov"] = str(cfg["hfov"])
         specs = [rgb]
 
         # ── panorama rig: 4 RGB + 4 depth at 400x400 hfov 120 ──
@@ -840,13 +894,10 @@ class R2RCEEnv:
         for cam in range(self.PANO_VIEWS):
             yaw = 2.0 * math.pi * cam / self.PANO_VIEWS
             for kind in ("color", "depth"):
-                spec = habitat_sim.SensorSpec()
+                sensor_type = (habitat_sim.SensorType.COLOR if kind == "color"
+                               else habitat_sim.SensorType.DEPTH)
+                spec = camera_spec(sensor_type, pano_px, pano_hfov)
                 spec.uuid = ("pano_rgb_%d" % cam) if kind == "color" else ("pano_depth_%d" % cam)
-                spec.sensor_type = (habitat_sim.SensorType.COLOR if kind == "color"
-                                    else habitat_sim.SensorType.DEPTH)
-                spec.resolution = [pano_px, pano_px]
-                spec.position = [0.0, float(cfg["camera_height"]), 0.0]
-                spec.parameters["hfov"] = str(pano_hfov)
                 spec.orientation = [0.0, yaw, 0.0]
                 specs.append(spec)
 
@@ -868,8 +919,12 @@ class R2RCEEnv:
         }
 
         self._sim = habitat_sim.Simulator(habitat_sim.Configuration(sim_cfg, [agent_cfg]))
+        self._gaussian_transform = transform
         if os.path.isfile(navmesh):
-            self._sim.pathfinder.load_nav_mesh(navmesh)
+            loaded = self._sim.pathfinder.load_nav_mesh(navmesh)
+            if loaded is False or not self._sim.pathfinder.is_loaded:
+                self._close_scene()
+                raise RuntimeError("failed to load navmesh: " + navmesh)
         else:
             log.warning("no navmesh at %s — recomputing", navmesh)
             settings = habitat_sim.NavMeshSettings()
@@ -889,6 +944,7 @@ class R2RCEEnv:
             except Exception:  # noqa: BLE001 - teardown must not mask the real error
                 pass
         self._sim = None
+        self._gaussian_transform = None
         self._pathfinder = None
         self._scene_path = None
 
@@ -974,6 +1030,7 @@ class R2RCEEnv:
             "instruction_id": (ep.get("instruction") or {}).get("instruction_id"),
             "annotation_role": ep.get("annotation_role"),
             "dataset": self.dataset,
+            "task_type": (ep.get("task") or {}).get("type", "navigation"),
             "geodesic_distance": float((ep.get("info") or {}).get("geodesic_distance", 0.0)),
             "step_count": self._step_index,
             "done": self._done,
@@ -1113,10 +1170,36 @@ class R2RCEEnv:
             self._capture_motion_history = False
             self._motion_history = []
 
+    @timed("environment.render", "sensor_observations")
+    def _sensor_observations(self):
+        transform = getattr(self, "_gaussian_transform", None)
+        if transform is None:
+            return self._sim.get_sensor_observations()
+        # This Habitat-GS renderer ignores visual-node transforms. Render with
+        # the inverse camera pose, then restore the navigation pose even on
+        # failure. The simulator thread owns this entire operation.
+        import habitat_sim
+        import quaternion
+        scale = float(np.cbrt(np.linalg.det(transform[:3, :3])))
+        rotation = transform[:3, :3] / scale
+        agent = self._sim.get_agent(0)
+        state = agent.get_state()
+        camera = habitat_sim.AgentState()
+        camera.position = np.asarray(rotation.T @ (state.position - transform[:3, 3]) / scale, dtype=np.float32)
+        camera.rotation = quaternion.from_rotation_matrix(rotation.T @ quaternion.as_rotation_matrix(state.rotation))
+        try:
+            agent.set_state(camera, reset_sensors=True)
+            observations = self._sim.get_sensor_observations()
+            # Copy before restoring sensor poses: Habitat owns the buffers.
+            return {name: np.array(value, copy=True) * scale if name.startswith("pano_depth_")
+                    else np.array(value, copy=True) for name, value in observations.items()}
+        finally:
+            agent.set_state(state, reset_sensors=True)
+
     def _record_motion_frame(self):
         if not getattr(self, '_capture_motion_history', False) or self.blind:
             return
-        observations = self._sim.get_sensor_observations()
+        observations = self._sensor_observations()
         self._motion_history.append({'views': {
             name: base64.b64encode(_encode_png(np.asarray(
                 observations['pano_rgb_%d' % cam], dtype=np.uint8)[..., :3])).decode('ascii')
@@ -1142,7 +1225,7 @@ class R2RCEEnv:
             if self.blind:
                 rgb = _blind_frame(size, [self._step_index, self._collisions, len(self._agent_path)])
             else:
-                obs = self._sim.get_sensor_observations()
+                obs = self._sensor_observations()
                 rgb = np.asarray(obs["rgb"], dtype=np.uint8)
                 if rgb.ndim == 3 and rgb.shape[-1] == 4:
                     rgb = rgb[..., :3]
@@ -1385,7 +1468,7 @@ class R2RCEEnv:
                     "revisiting_earlier_position": self._revisiting(),
                 }
 
-            obs = self._sim.get_sensor_observations()
+            obs = self._sensor_observations()
             views, depths, arrays = {}, {}, {}
             for cam, name in enumerate(self.PANO_NAMES):
                 rgb = np.asarray(obs["pano_rgb_%d" % cam], dtype=np.uint8)
@@ -1548,8 +1631,10 @@ class R2RCEEnv:
         anything longer means the way ahead is genuinely blocked, which is
         information the agent needs rather than something to route around.
 
-        Charging is per 0.25 m of arc, identical to the primitives, and the path is
-        recorded at that resolution so the place graph stays connected.
+        Charging is per step_size_m of arc, rounding up a final partial step.
+        With limited budget, execute the affordable path prefix and commit its
+        final pose. Budget exhaustion is not an obstacle. The path is recorded
+        at that resolution so the place graph stays connected.
         """
         import habitat_sim
 
@@ -1579,33 +1664,38 @@ class R2RCEEnv:
         except Exception:  # noqa: BLE001 - never let the aid break the move
             return None
 
-        max_steps = int(cfg["max_steps"])
+        remaining = max(0, int(cfg["max_steps"]) - self._step_index)
+        allowance = remaining * step_m
         placed = np.asarray(pos, dtype=np.float32)
-        walked, charge = 0.0, 0
+        walked = 0.0
         for q in [np.asarray(v, dtype=np.float32) for v in sp.points[1:]]:
             leg = math.hypot(float(q[0]) - float(placed[0]),
                              float(q[2]) - float(placed[2]))
             if leg < 1e-6:
                 continue
-            need = int((walked + leg) / step_m) - charge
-            if self._step_index + need >= max_steps:
-                return (round(walked, 3), True, True)
-            self._step_index += need
-            charge += need
-            walked += leg
-            subs = max(1, int(math.ceil(leg / step_m - 1e-9)))
+            available = max(0.0, allowance - walked)
+            if available <= 1e-8:
+                break
+            take = min(leg, available)
+            origin = placed.copy()
+            target = origin + (q - origin) * (take / leg)
+            subs = max(1, int(math.ceil(take / step_m - 1e-9)))
             for i in range(1, subs + 1):
-                t = i / float(subs)
-                pt = [float(placed[0]) + (float(q[0]) - float(placed[0])) * t,
-                      float(placed[1]) + (float(q[1]) - float(placed[1])) * t,
-                      float(placed[2]) + (float(q[2]) - float(placed[2])) * t]
+                point = origin + (target - origin) * (i / float(subs))
+                st = self._sim.get_agent(0).get_state()
+                st.position = point
+                self._sim.get_agent(0).set_state(st)
+                pt = list(map(float, point))
                 if not self._agent_path or pt != self._agent_path[-1]:
                     self._agent_path.append(pt)
-            placed = q
-        st = self._sim.get_agent(0).get_state()
-        st.position = placed
-        self._sim.get_agent(0).set_state(st)
-        self._record_motion_frame()
+                self._record_motion_frame()
+            walked += take
+            placed = target
+            if take < leg:
+                break
+        # Charge partial steps too. A short final leg must not become free motion,
+        # and an exact budget fit must execute rather than being refused.
+        self._step_index += min(remaining, int(math.ceil(walked / step_m - 1e-7)))
         return (round(walked, 3), False, True)
 
     @on_sim_thread
@@ -1636,6 +1726,7 @@ class R2RCEEnv:
             cfg = self.config
             start_pos, _ = self._agent_state()
             start_pos = np.asarray(start_pos, dtype=np.float64)
+            start_steps = self._step_index
 
             # apply the turn as one pose update rather than N turn primitives:
             # a 90 degree turn should not cost 6 steps when the agent asked for
@@ -1695,7 +1786,9 @@ class R2RCEEnv:
                 "turned_deg": round(math.degrees(float(angle_rad)), 1),
                 "blocked": blocked,
                 "routed": routed,
-                "steps_used": ksteps,
+                "steps_used": self._step_index - start_steps,
+                "budget_exhausted": truncated,
+                "end_reason": "step_budget_exhausted" if truncated else None,
                 "step_count": self._step_index,
                 "terminated": bool(self._stop_called),
                 "truncated": truncated,
@@ -1799,7 +1892,8 @@ class R2RCEEnv:
 
         cur = self._agent_path[-1] if self._agent_path else ep["start_position"]
         d_goal = self._geodesic(cur, goal)
-        success = float(self._stop_called and d_goal <= cfg["success_distance"])
+        endpoint_success = float(self._stop_called and d_goal <= cfg["success_distance"])
+        success = endpoint_success
 
         oracle = 0.0
         for p in self._agent_path:
@@ -1816,10 +1910,36 @@ class R2RCEEnv:
             )
 
         gd = self._geodesic(ep["start_position"], goal)
+        route_metrics = {}
+        if ep.get("task"):
+            from .task_scoring import route_progress, distance
+            task = ep["task"]
+            progress = route_progress(self._agent_path, task, self._geodesic)
+            minimum = float(task.get("min_path_length_m", 0.0))
+            complete = progress["completed_at"] is not None and path_len >= minimum
+            success = float(bool(endpoint_success) and complete)
+            # For a circuit, ordinary start->goal distance is zero. Use the
+            # reviewed full-route reference length for this task's SPL instead.
+            gd = float(task["reference_length_m"])
+            oracle, travelled = 0.0, 0.0
+            for i, point in enumerate(self._agent_path):
+                if i:
+                    travelled += distance(self._agent_path[i - 1], point)
+                if (progress["completed_at"] is not None and i >= progress["completed_at"]
+                        and travelled >= minimum and self._geodesic(point, goal) <= cfg["success_distance"]):
+                    oracle = 1.0
+                    break
+            route_metrics = {"endpoint_success": endpoint_success,
+                             "route_completion": round(progress["completion"], 4),
+                             "route_checkpoints_visited": float(progress["visited"]),
+                             "route_checkpoints_total": float(progress["total"]),
+                             "route_minimum_length_met": float(path_len >= minimum)}
         spl = success * (gd / max(path_len, gd) if max(path_len, gd) > 0 else 1.0)
 
         gt = self._gt.get(str(ep.get("episode_id", "")), [])
         ndtw = _ndtw(self._agent_path, gt, cfg["success_distance"]) if gt else None
+        if gt and ep.get("task", {}).get("order") == "either":
+            ndtw = max(ndtw, _ndtw(self._agent_path, list(reversed(gt)), cfg["success_distance"]))
 
         return {
             "distance_to_goal": round(d_goal, 4),
@@ -1834,6 +1954,7 @@ class R2RCEEnv:
             "collisions": float(self._collisions),
             "teleports": float(self._teleports),
             "teleport_fallbacks": float(self._teleport_fallbacks),
+            **route_metrics,
         }
 
     @on_sim_thread
@@ -2822,6 +2943,9 @@ class R2RCEEnv:
             return {
                 **self._dataset_info,
                 "name": "r2rce",
+                "backend": self.backend,
+                "scene_root": str(Path(self.scene_root).resolve()),
+                "scene_dataset_config": self.scene_dataset_config,
                 "interface_variant": _INTERFACE_VARIANT,
                 "gpu_device_id": int(os.environ.get("NAVGPT_GPU_DEVICE_ID", "0")),
                 "status": "ok",
@@ -2832,6 +2956,7 @@ class R2RCEEnv:
                 "episode_index": self._ep_index,
                 "gt_paths": len(self._gt),
                 "gt_covered": self._gt_coverage,
+                "require_dense_gt": bool(self.config.get("require_dense_gt", True)),
                 "caliber": {
                     "turn_angle_deg": self.config["turn_angle_deg"],
                     "step_size_m": self.config["step_size_m"],

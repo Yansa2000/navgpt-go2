@@ -2,7 +2,7 @@
 
     python -m navgpt.environment --config configs/experiments/vln/navgpt3_astra_r2r.yaml
 
-Run it with the Habitat environment's Python (habitat-sim 0.1.7). The experiment
+Run it with the Habitat or Habitat-GS environment's Python. The experiment
 config selects the dataset, episode set and rendering settings; ``--port`` and
 ``--gpu`` place one service of several for sharded runs.
 """
@@ -12,7 +12,7 @@ import os
 import sys
 
 
-def _ensure_runtime_libraries():
+def _ensure_runtime_libraries(module="navgpt.environment"):
     """habitat-sim needs its environment's libraries ahead of the system's and an
     explicit EGL vendor path. Both are read at process start, so set them and
     re-execute once."""
@@ -27,13 +27,13 @@ def _ensure_runtime_libraries():
                    "/etc/glvnd/egl_vendor.d:/usr/share/glvnd/egl_vendor.d")
     env.setdefault("MAGNUM_LOG", "quiet")
     env.setdefault("HABITAT_SIM_LOG", "quiet")
-    os.execve(sys.executable, [sys.executable, "-m", "navgpt.environment", *sys.argv[1:]], env)
+    os.execve(sys.executable, [sys.executable, "-m", module, *sys.argv[1:]], env)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="python -m navgpt.environment",
-        description="NavGPT Environment service for R2R-CE / RxR-CE (habitat-sim 0.1.7)")
+        description="NavGPT Environment service for R2R-CE / RxR-CE (Habitat-Sim / Habitat-GS)")
     parser.add_argument("--config", required=True, help="experiment YAML file")
     parser.add_argument("--paths", help="machine paths file (default: configs/paths.yaml)")
     parser.add_argument("--port", type=int, help="override the port in environment.url")
