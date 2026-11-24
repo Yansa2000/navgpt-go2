@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import atexit
 import logging
 import signal
+from navgpt.timing import Span
 
 # ---------------------------------------------------------------------------
 # NavGPT VLA service — inference and TELEPORT conversion
@@ -43,11 +44,12 @@ class NavGPTVLAService:
         navigation = self.agent.act(images, text)
 
         # Use waypoint[1] as the action (matching NaVid)
-        action = update_agent_state(
-            current_global_state=state,
-            relative_change={"x": navigation[1][0], "y": navigation[1][1], "theta": navigation[1][2]},
-        )
-        return add_is_stuck(action, is_stuck), navigation
+        with Span("vla.action_conversion", "waypoint_to_action"):
+            action = update_agent_state(
+                current_global_state=state,
+                relative_change={"x": navigation[1][0], "y": navigation[1][1], "theta": navigation[1][2]},
+            )
+            return add_is_stuck(action, is_stuck), navigation
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +93,24 @@ def main(options: dict):
     from .images import decode_base64_to_image
 
     app = Flask(__name__)
+    from navgpt.timing import Span, trace_context
+    from flask import g
+
+    @app.before_request
+    def timing_begin():
+        g.nav_trace = trace_context(request.headers.get("X-NavGPT-Trace-Id"),
+                                    request.headers.get("X-NavGPT-Parent-Span-Id"))
+        g.nav_trace.__enter__()
+        g.nav_span = Span("vla.server", request.path)
+        g.nav_span.__enter__()
+
+    @app.teardown_request
+    def timing_end(error):
+        if hasattr(g, "nav_span"):
+            g.nav_span.__exit__(type(error) if error else None, error, None)
+            g.nav_trace.__exit__(type(error) if error else None, error, None)
+            del g.nav_span
+            del g.nav_trace
 
     # --- Logging ---
     os.makedirs(args.result_path, exist_ok=True)
@@ -151,8 +171,12 @@ def main(options: dict):
     def serialized(fn):
         @functools.wraps(fn)
         def wrapper(*a, **kw):
-            with history_lock:
+            with Span("vla.queue", "history_lock"):
+                history_lock.acquire()
+            try:
                 return fn(*a, **kw)
+            finally:
+                history_lock.release()
         return wrapper
 
     # --- Routes ---
@@ -218,10 +242,11 @@ def main(options: dict):
     def act():
         try:
             data = request.json
-            rgb_front = decode_base64_to_image(data['rgb_front'])
-            rgb_right = decode_base64_to_image(data['rgb_right'])
-            rgb_back = decode_base64_to_image(data['rgb_back'])
-            rgb_left = decode_base64_to_image(data['rgb_left'])
+            with Span("image.decode", "vla_input"):
+                rgb_front = decode_base64_to_image(data['rgb_front'])
+                rgb_right = decode_base64_to_image(data['rgb_right'])
+                rgb_back = decode_base64_to_image(data['rgb_back'])
+                rgb_left = decode_base64_to_image(data['rgb_left'])
             text = data['text']
             global_gps = data['global_gps']
             global_compass = quaternion.from_float_array(np.array(data['global_compass']))

@@ -32,7 +32,7 @@ import math
 import threading
 from typing import Any
 
-import requests
+from navgpt.timing import requests, timed
 
 log = logging.getLogger("navgpt.planner.vla")
 
@@ -178,6 +178,7 @@ class NavGPTVLAClient:
 
     # ── inference ──
 
+    @timed("vla.client", "act")
     def act(self, views: dict[str, str], instruction: str, episode_id: str,
             position, rotation_wxyz, is_stuck: bool = False) -> dict[str, Any]:
         """One VLA step.

@@ -17,7 +17,7 @@ environment:
   allow_sliding: true
 
 vla:
-  url: http://127.0.0.1:8000
+  url: http://127.0.0.1:28473
   checkpoint: navgpt3-8b           # key under `checkpoints` in configs/paths.yaml
   visual_token_budget: 3072
   frame_cache: precompute

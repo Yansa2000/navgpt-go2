@@ -22,6 +22,7 @@ import torch
 
 from .runtime.embodiments import ROBOT_SCALE_CONFIGS
 from .runtime.models.image_processing_navgpt3 import allocate_vision_tokens, compute_frame_change_scores
+from navgpt.timing import Span, timed, active
 from .runtime.inference import MODEL_INPUTS, build_prompt, load_from_pretrained
 
 _DEFAULT_CAMERA_WEIGHTS: dict[int, list[float]] = {
@@ -222,23 +223,36 @@ class NavGPTVLA:
         patches, grids = [], []
         for pos, step_idx in enumerate(index_list):
             if step_idx not in self.multi_res_cache:
-                self._cache_step_all_resolutions(step_idx)
+                history_steps = len(self.rgb_lists[0])
+                with Span(
+                    "vla.input.cache_rebuild", "all_resolutions",
+                    step_idx=step_idx,
+                    history_steps=history_steps,
+                    age_steps=history_steps - 1 - step_idx,
+                    outside_recent_window=step_idx < max(0, history_steps - self.max_sample_size * 2),
+                    image_budget_pairs=sum(len(limits) for limits in self.possible_token_limits),
+                ):
+                    self._cache_step_all_resolutions(step_idx)
             for cam in range(self.view_num):
                 limit = int(alloc[pos, cam])
                 cam_cache = self.multi_res_cache[step_idx][cam]
                 if limit not in cam_cache:
-                    cam_cache[limit] = self.processor.image_processor.preprocess_with_token_limit(
-                        self.rgb_lists[cam][step_idx], limit
-                    )
+                    with Span(
+                        "vla.input.budget_miss", "single_image",
+                        step_idx=step_idx, camera=cam, token_limit=limit,
+                    ):
+                        cam_cache[limit] = self.processor.image_processor.preprocess_with_token_limit(
+                            self.rgb_lists[cam][step_idx], limit
+                        )
                 image_patches, grid_thw = cam_cache[limit]
                 patches.append(image_patches)
                 grids.append(grid_thw)
 
-        return self.processor.encode_patches(
-            build_prompt(prompt),
-            torch.tensor(np.concatenate(patches), dtype=torch.float32),
-            torch.tensor(grids, dtype=torch.long),
-        )
+        with Span("vla.input.tensor_assembly", "concatenate_and_tensor", images=len(patches)):
+            pixel_values = torch.tensor(np.concatenate(patches), dtype=torch.float32)
+            image_grid_thw = torch.tensor(grids, dtype=torch.long)
+        with Span("vla.input.text_encoding", "encode_patches", images=len(patches)):
+            return self.processor.encode_patches(build_prompt(prompt), pixel_values, image_grid_thw)
 
     def _build_input_no_cache(self, prompt: str, index_list: list[int]):
         return self.processor(
@@ -257,10 +271,19 @@ class NavGPTVLA:
 
     def _model_forward(self, data) -> list:
         """Return the eight raw (normalised) waypoints as [[x, y, theta], ...]."""
-        inputs = {key: data[key].to(self.model.device) for key in MODEL_INPUTS}
-        with torch.inference_mode():
-            pred = self.model.predict_actions(**inputs)[0]
-        return pred.to(torch.float32).cpu().numpy().reshape(-1, 3).tolist()
+        with Span("vla.model", "predict_actions") as timing:
+            inputs = {key: data[key].to(self.model.device) for key in MODEL_INPUTS}
+            gpu = active() and str(self.model.device).startswith("cuda")
+            if gpu:
+                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                start.record()
+            with torch.inference_mode():
+                pred = self.model.predict_actions(**inputs)[0]
+            if gpu:
+                end.record()
+                end.synchronize()
+                timing.attributes["cuda_elapsed_ms"] = start.elapsed_time(end)
+            return pred.to(torch.float32).cpu().numpy().reshape(-1, 3).tolist()
 
     def predict_inference(self, instruction: str) -> list:
         total = len(self.rgb_lists[0])
@@ -271,10 +294,15 @@ class NavGPTVLA:
         prompt = self.PROMPT_TEMPLATE.format(self._build_image_describe(index_list), instruction)
 
         t0 = time.time()
-        if self.frame_cache == "precompute":
-            data = self._build_input_from_cache(prompt, index_list)
-        else:
-            data = self._build_input_no_cache(prompt, index_list)
+        with Span(
+            "vla.preprocess", "build_model_input",
+            history_steps=total, sampled_steps=len(index_list),
+            sample_mode=self.sample_mode, frame_cache=self.frame_cache,
+        ):
+            if self.frame_cache == "precompute":
+                data = self._build_input_from_cache(prompt, index_list)
+            else:
+                data = self._build_input_no_cache(prompt, index_list)
         print(f"[NavGPT VLA] preprocessing {time.time() - t0:.3f}s steps={len(index_list)} frame_cache={self.frame_cache}")
         return self._model_forward(data)
 
@@ -289,6 +317,7 @@ class NavGPTVLA:
         self.multi_res_cache.clear()
         torch.cuda.empty_cache()
 
+    @timed("vla.preprocess", "history_and_image_cache")
     def observe_history(self, images: list) -> None:
         """Append one step of observations without predicting an action.
 
