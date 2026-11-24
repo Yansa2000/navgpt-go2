@@ -45,7 +45,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-import requests
+from navgpt.timing import requests, timed
 from mcp.server.fastmcp import FastMCP, Image
 
 # The runtime spawns this file BY PATH (runner.mcp_launch),
@@ -151,14 +151,32 @@ LIVE_JPEG_QUALITY = int(os.environ.get("NAVGPT_LIVE_JPEG_QUALITY") or "88")
 # of each tool; the manifest line carries (tool, call number, label, kind).
 _tool_ctx: dict[str, Any] = {"tool": None, "call": 0}
 _tool_call_counts: dict[str, int] = {}
+_last_map_delivery: dict[str, Any] | None = None
+_move_progress = {"zero_streak": 0, "failed_actions": set()}
+
+
+def _reset_move_progress():
+    _move_progress["zero_streak"] = 0
+    _move_progress["failed_actions"].clear()
 
 
 def _tool_enter(name: str) -> None:
+    global _last_map_delivery
+    # Only an explicit inspection/replan resets the guard; images automatically
+    # attached to a failed move do not authorize endlessly repeating it.
+    if name in ("observe_forward", "observe_panorama", "observe_map",
+                "navigate_by_instruction", "navigate_to_node"):
+        _reset_move_progress()
+    # Another tool can replace the model's newest image batch or change labels
+    # and pose. Send a complete map again after it, even if movement was blocked.
+    if name != "observe_map":
+        _last_map_delivery = None
     _tool_call_counts[name] = _tool_call_counts.get(name, 0) + 1
     _tool_ctx["tool"] = name
     _tool_ctx["call"] = _tool_call_counts[name]
 
 
+@timed("image.encode", "live_frame")
 def _encode_live(png: bytes) -> tuple[bytes, str]:
     """(bytes, extension) for the on-disk copy of a frame."""
     if LIVE_FORMAT == "png":
@@ -558,6 +576,9 @@ _MAP_DESC = (
     "in circles is one of the most common ways this task is failed, and it is "
     "invisible from the camera alone — the result also reports "
     "revisiting_earlier_position outright."
+    " Consecutive calls with unchanged pose, route, observed coverage and place "
+    "labels return a short map_unchanged message referencing the last full map, "
+    "without repeating its image or node list. Reuse that map to choose what to do next."
 )
 
 
@@ -569,7 +590,8 @@ _VLA_DESC = (
     "Before a later corrective call, compare the returned views and route evidence "
     "with the original goal. Pass a self-contained instruction for the remaining "
     "route from the observed current position, including the next supported landmark "
-    "or direction and the original stopping condition. Omit completed clauses; "
+    "or direction. Track the original stopping condition, but do not ask for a "
+    "final return before its route prerequisites are complete. Omit completed clauses; "
     "do not invent landmarks or change the goal. Reuse the previous instruction "
     "only for intentional continuation when it still fits. With no argument, a "
     "scheduled pause resumes its active instruction; otherwise the episode's "
@@ -596,11 +618,12 @@ _VLA_DESC = (
     "STOP ends the episode, and judging whether you are actually at the endpoint "
     "the instruction describes is the part you cannot hand over.\n"
     "\n"
-    "HOW TO USE IT: normally one call at the start. Then read the four returned "
-    "views against the instruction, walk the last few metres yourself with navigate_relative() "
-    "if it finished short or overshot, and STOP when the view matches the "
-    "endpoint. The four views it returns are exactly what observe_panorama() gives, so "
-    "do not spend a turn on observe_panorama straight afterwards."
+    "HOW TO USE IT: compare the executed route and returned views with the whole "
+    "instruction. Continue unfinished segments and correct unexpected turns or "
+    "revisits with a revised local instruction or navigate_relative(). Inspect "
+    "again when the available views or map are insufficient. A per-call limit or "
+    "VLA arrival signal does not establish completion. STOP only after required "
+    "visits, route coverage, ordering and the stopping condition are verified."
 )
 
 
@@ -675,6 +698,25 @@ def move(turn_deg: float, distance_m: float) -> list:
         return ["invalid arguments — turn_deg and distance_m must be numbers"]
     if dist < 0:
         return ["distance_m must be >= 0 (use turn_deg to turn around)"]
+    if not math.isfinite(bearing) or not math.isfinite(dist):
+        return ["turn_deg and distance_m must be finite"]
+
+    action_key = (round((bearing + 180) % 360 - 180, 3), round(dist, 3))
+    if (_move_progress["zero_streak"] >= 2 and dist > 0
+            and action_key in _move_progress["failed_actions"]):
+        refusal = {
+            "action_rejected": True, "reason": "repeated_zero_progress",
+            "actions_executed": [], "walked_m": 0.0, "steps_used": 0,
+            "consecutive_zero_progress_moves": _move_progress["zero_streak"],
+            "steps_taken_total": _steps_taken,
+            "steps_remaining_approx": max(0, STEP_BUDGET - _steps_taken),
+            "episode_over": False,
+            "required_action": "Do not repeat this failed move. Shorten the distance, "
+                "choose a different bearing, explicitly inspect the current views/map, "
+                "or replan the remaining segment before another attempt.",
+        }
+        _live_log({"move": [bearing, dist], **refusal})
+        return [json.dumps(refusal)]
 
     # Report the clearance we are about to walk into. This is the calibration the
     # surface exists for, so it must describe the pose we are leaving FROM.
@@ -705,12 +747,19 @@ def move(turn_deg: float, distance_m: float) -> list:
     if out.get("terminated") or out.get("truncated"):
         _episode_over = True
         _end_reason = "step_budget_exhausted"
+    if float(out.get("walked_m") or 0) >= 0.01 or (dist == 0 and bearing != 0):
+        _reset_move_progress()
+    elif dist > 0 and not _episode_over:
+        _move_progress["zero_streak"] += 1
+        _move_progress["failed_actions"].add(action_key)
 
     status = {
         "turned_deg": out.get("turned_deg"),
         "requested_m": out.get("requested_m"),
         "walked_m": out.get("walked_m"),
         "blocked": out.get("blocked"),
+        "budget_exhausted": bool(out.get("budget_exhausted") or out.get("truncated")),
+        "steps_used": out.get("steps_used"),
         # detour_m = ground walked beyond the straight-line displacement. `routed`
         # alone is true for any navmesh walk, which is not "went round something";
         # a detour is when the route actually bent.
@@ -721,6 +770,11 @@ def move(turn_deg: float, distance_m: float) -> list:
         "steps_remaining_approx": max(0, STEP_BUDGET - _steps_taken),
         "episode_over": _episode_over,
     }
+    if _move_progress["zero_streak"] >= 2 and not _episode_over:
+        status["consecutive_zero_progress_moves"] = _move_progress["zero_streak"]
+        status["required_action"] = (
+            "Repeated zero progress: change bearing/shorten the move, explicitly "
+            "inspect current views/map, or replan. Repeating a failed move is rejected.")
     if _episode_over:
         status["end_reason"] = _end_reason
     if _HAS_PLACES and not _episode_over:
@@ -772,6 +826,7 @@ def _fetch_map() -> tuple[bytes, dict[str, Any]] | tuple[None, str]:
                      ("walked_m", "walked_m"),
                      ("revisiting_earlier_position", "revisiting_earlier_position"),
                      ("seen_area_m2", "seen_area_m2"),
+                     ("seen_cells", "seen_cells"),
                      ("unobserved_fraction_of_frame", "unobserved_fraction_of_frame"),
                      ("map_extent_m", "frame_extent_m"),
                      ("metres_per_pixel", "meters_per_pixel"),
@@ -1047,6 +1102,7 @@ def local_map() -> list:      # registered as observe_map; see the bottom
     the last observe_panorama saw, so calling it after walking would place the
     agent outside its own coverage.
     """
+    global _last_map_delivery
     _tool_enter("observe_map")
     _pano()
     if _last_pose is None:
@@ -1064,12 +1120,30 @@ def local_map() -> list:      # registered as observe_map; see the bottom
     # pointing, how far am I from where I started, have I been here before — and
     # the frame/scale/legend boilerplate comes last.
     png, status = got
-    _bump_obs(png, "map", kind="map")
     table = None
     if _HAS_PLACES:
         payload = _fetch_places()
         if payload and payload.get("places"):
             table = _format_places(payload)
+    # Coverage only grows within an episode. Compare its exact cell count,
+    # rather than rounded area or PNG bytes (the PNG has a changing view ID).
+    # Older services lacking this count retain the full-response behavior.
+    fingerprint = None
+    if status.get("seen_cells") is not None:
+        state = {"pose": _last_pose, "steps": _steps_taken, "places": table,
+                 "map": {key: status.get(key) for key in (
+                     "seen_cells", "walked_m", "you_are_at_px", "started_at_px",
+                     "map_extent_m", "metres_per_pixel", "revisiting_earlier_position")}}
+        fingerprint = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+    if fingerprint is not None and _last_map_delivery and _last_map_delivery["fingerprint"] == fingerprint:
+        reference = _last_map_delivery["reference"]
+        _live_log({"local_map": True, "map_unchanged": True, "map_reference": reference})
+        return [json.dumps({"map_unchanged": True, "map_reference": reference,
+                            "message": "No new map information. Reuse the last full map and place list "
+                                       "to choose your next action; another identical map query adds no information."})]
+    _bump_obs(png, "map", kind="map")
+    _last_map_delivery = {"fingerprint": fingerprint,
+                          "reference": "observe_map:{}".format(_tool_ctx["call"])}
     _live_log({"local_map": True,
                "seen_area_m2": status["seen_area_m2"],
                "revisiting": status["revisiting_earlier_position"]})
@@ -1680,16 +1754,18 @@ _ARRIVE_DESC = (
     "and stops there — the retrace walks back over ground you "
     "already covered.\n"
     "\n"
-    "WHY THIS TOOL EXISTS instead of a plain STOP. Ending the episode is a CHOICE "
-    "BETWEEN CANDIDATES — where you stand, or somewhere you recorded — rather than a "
-    "reflex from wherever the robot happens to be. Both errors cost the same episode "
-    "and neither is the safe default: always preferring the place you bound to the "
-    "last clause loses the episodes where you were already at the end, and always "
-    "preferring where you stand loses the episodes where the route plainly continued "
-    "past you. So name your target and say why it beats the other.\n"
+    "BEFORE CALLING: explain observed evidence that ALL required route actions, "
+    "visits, counts and ordering are complete, and why the chosen stopping place "
+    "satisfies the instruction. A known destination or return node alone is "
+    "insufficient. For a loop/patrol, verify the circuit before the final return; "
+    "turning in place or retracing one side does not complete it. If work remains, "
+    "inspect/correct the route or use navigate_to_node() to reposition without "
+    "stopping. Do not use this tool just to return to a node while work remains.\n"
     "\n"
-    "You do not need to be certain, see the landmark, or be able to name the room. "
-    "You need to be within 3 metres of where the last clause points."
+    "After completing the route, stop within 3 metres of the required position "
+    "when the instruction specifies a position goal. If completion is impossible "
+    "within the available movement budget or observed traversability constraints, "
+    "report the unfinished requirements and the evidence; do not claim success."
 )
 
 
@@ -1697,9 +1773,9 @@ def arrive(where: Any = "here") -> list:
     """Terminal action for the place-carrying conditions: stop, having named where.
 
     Profiles without a node graph can only stop where they stand. For
-    `planner_memory`/`planner_vla_memory`, ending the episode is a CHOICE BETWEEN
-    CANDIDATES rather than a reflex from wherever the robot happens to stand: the
-    agent may name a recorded place to retrace to before stopping.
+    `planner_memory`/`planner_vla_memory`, the agent may name a recorded place to
+    retrace to before stopping. Whole-task verification is the Planner's decision;
+    this tool does not consult reference paths or infer semantic completion.
 
     Telemetry is deliberately identical to a primitive STOP: the same `steps_taken_total`
     key the runner's EventSink keys on, the same `end_reason`, so a run using
@@ -1844,6 +1920,7 @@ def _bump_obs(png: bytes, label: str | None = None, kind: str = "view") -> None:
 
 
 def _register(name, description, fn):
+    fn = timed("mcp.tool", name)(fn)
     if _ABLATION and name not in _CAPABILITIES[BUNDLE]:
         return
     if not _ABLATION:

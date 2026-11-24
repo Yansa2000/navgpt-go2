@@ -27,20 +27,24 @@ EXPERIMENTS_DIR = REPO_ROOT / "configs" / "experiments"
 
 KEYS = {
     "dataset": {"name", "split", "episodes", "episodes_file", "ground_truth_split",
-                "ground_truth_file", "languages", "roles"},
+                "ground_truth_file", "languages", "roles", "require_dense_gt"},
     "environment": {"url", "max_steps", "forward_view_px", "panorama_view_px",
-                    "turn_angle_deg", "step_size_m", "allow_sliding"},
+                    "turn_angle_deg", "step_size_m", "allow_sliding", "backend",
+                    "scene_dataset_config", "camera_height", "scene_root", "gaussian_transform"},
     "vla": {"url", "checkpoint", "visual_token_budget", "frame_cache",
             "gpu_memory_fraction", "seed"},
     "planner": {"runtime", "model", "effort", "service_tier", "tools", "max_turns",
-                "episode_timeout_s", "max_budget_usd"},
+                "episode_timeout_s", "max_budget_usd", "base_url", "api_key_env",
+                "request_timeout_s", "max_tokens", "temperature", "image_max_edge", "extra_body",
+                "context_budget_tokens", "context_recent_turns", "context_memory_chars"},
     "harness": {"interface", "review_every", "route_finding", "vla_steps_per_call"},
     "output": {"dir", "save_frames"},
 }
 DOCS = "docs/USAGE.md#experiment-configs"
 TOP_LEVEL = set(KEYS) | {"name", "gpus"}
 EFFORTS = {"claude": ("low", "medium", "high", "xhigh", "max"),
-           "codex": ("none", "minimal", "low", "medium", "high", "xhigh")}
+           "codex": ("none", "minimal", "low", "medium", "high", "xhigh"),
+           "openai_compatible": ("none", "minimal", "low", "medium", "high", "xhigh")}
 PATH_GROUPS = {"data", "episodes", "checkpoints", "codex_bin", "python"}
 # Service interpreters used by `navgpt launch` unless paths.yaml sets `python`.
 INTERPRETERS = {"environment": ".envs/habitat/bin/python", "vla": ".envs/vla/bin/python"}
@@ -226,18 +230,35 @@ class Settings:
             output_root=str(output.get("dir", RunConfig.output_root)),
             live=bool(output.get("save_frames", False)),
         )
+        cfg.require_dense_gt = ds.get("require_dense_gt", True)
+        if not isinstance(cfg.require_dense_gt, bool):
+            raise SettingsError("dataset.require_dense_gt must be a boolean")
         if not self.has_planner:
             cfg.condition = VLA_ONLY
             cfg.max_budget_usd = None
             return cfg
 
         runtime = str(planner.get("runtime", "claude"))
-        if runtime not in ("claude", "codex"):
-            raise SettingsError("planner.runtime must be claude or codex, not {!r}".format(runtime))
+        if runtime not in ("claude", "codex", "openai_compatible"):
+            raise SettingsError("planner.runtime must be claude, codex or openai_compatible, not {!r}".format(runtime))
         cfg.planner_runtime = runtime
         cfg.model = str(planner.get("model") or (DEFAULT_CODEX_MODEL if runtime == "codex"
                                                  else DEFAULT_MODEL))
         cfg.effort = planner.get("effort")
+        if runtime == "openai_compatible":
+            if not planner.get("model"):
+                raise SettingsError("openai_compatible requires planner.model")
+            cfg.base_url = str(planner.get("base_url", cfg.base_url)).rstrip("/")
+            cfg.api_key_env = planner.get("api_key_env")
+            cfg.request_timeout_s = float(planner.get("request_timeout_s", cfg.request_timeout_s))
+            cfg.max_tokens = int(planner.get("max_tokens", cfg.max_tokens))
+            cfg.temperature = float(planner.get("temperature", cfg.temperature))
+            cfg.image_max_edge = int(planner.get("image_max_edge", cfg.image_max_edge))
+            for key in ("context_budget_tokens", "context_recent_turns", "context_memory_chars"):
+                setattr(cfg, key, int(planner.get(key, getattr(cfg, key))))
+            cfg.extra_body = planner.get("extra_body", {})
+            if not isinstance(cfg.extra_body, dict):
+                raise SettingsError("planner.extra_body must be a mapping")
         if cfg.effort is not None and cfg.effort not in EFFORTS[runtime]:
             raise SettingsError("planner.effort for the {} runtime must be one of {}".format(
                 runtime, ", ".join(EFFORTS[runtime])))
@@ -282,6 +303,8 @@ class Settings:
     # ── services ──
 
     def environment_options(self) -> dict:
+        from .environment.scenes import validate_scene_options
+
         ds, env = self.section("dataset"), self.section("environment")
         name = str(ds.get("name", "r2r"))
         if name not in ("r2r", "rxr"):
@@ -290,22 +313,47 @@ class Settings:
         episodes_file = ds.get("episodes_file")
         if episodes_file:
             episodes_file = self.lookup("episodes", episodes_file, "episode file")
+        gt_file = ds.get("ground_truth_file")
+        if gt_file:
+            gt_file = self.lookup("episodes", gt_file, "ground-truth file")
+        backend = str(env.get("backend", "habitat"))
+        scene_dataset_config = env.get("scene_dataset_config")
+        if scene_dataset_config:
+            scene_dataset_config = self.lookup("data", scene_dataset_config, "scene dataset config")
+        try:
+            validate_scene_options(backend, scene_dataset_config)
+        except ValueError as exc:
+            raise SettingsError(str(exc)) from None
         config = {"max_steps": int(env.get("max_steps", 500))}
+        require_gt = ds.get("require_dense_gt", True)
+        if not isinstance(require_gt, bool):
+            raise SettingsError("dataset.require_dense_gt must be a boolean")
+        config["require_dense_gt"] = require_gt
+        if env.get("gaussian_transform"):
+            config["gaussian_transform"] = self.lookup("data", env["gaussian_transform"], "Gaussian transform")
         for key, target in (("forward_view_px", "rgb_size"), ("panorama_view_px", "pano_size"),
                             ("turn_angle_deg", "turn_angle_deg"),
-                            ("step_size_m", "step_size_m"), ("allow_sliding", "allow_sliding")):
+                            ("step_size_m", "step_size_m"), ("allow_sliding", "allow_sliding"),
+                            ("camera_height", "camera_height")):
             if key in env:
                 config[target] = env[key]
+        if "camera_height" in config:
+            import math
+            value = config["camera_height"]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                raise SettingsError("environment.camera_height must be a positive finite number in metres")
         listify = lambda v: ",".join(v) if isinstance(v, (list, tuple)) else v
         return {
             "dataset": name,
             "split": str(ds.get("split", "val_unseen")),
             "data_root": None if episodes_file and not ds.get("ground_truth_split") else
                          self.lookup("data", name, "dataset root"),
-            "scene_root": self.lookup("data", "scenes", "scene root"),
+            "scene_root": self.lookup("data", env.get("scene_root", "scenes"), "scene root"),
+            "backend": backend,
+            "scene_dataset_config": scene_dataset_config,
             "episodes_file": episodes_file,
             "gt_split": ds.get("ground_truth_split"),
-            "gt_file": ds.get("ground_truth_file"),
+            "gt_file": gt_file,
             "languages": listify(ds.get("languages", ["en-US", "en-IN"])),
             "roles": listify(ds.get("roles", ["guide"])),
             "interface": str(self.section("harness").get("interface", "standard")),

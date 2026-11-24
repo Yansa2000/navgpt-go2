@@ -5,6 +5,8 @@ data:
   r2r: /path/to/R2R_VLNCE_v1-3_preprocessed   # holds val_unseen/val_unseen.json.gz
   rxr: /path/to/RxR_VLNCE_v0                  # holds val_unseen/val_unseen_guide.json.gz
   scenes: /path/to/scene-datasets             # parent of mp3d/<scan>/<scan>.glb
+  # For Habitat-GS, set scenes to the root joined with each episode.scene_id.
+  # gs_scene_dataset: /mnt/data/datasets/gs_scenes/val.scene_dataset_config.json
 
 # Curated episode files, referenced as dataset.episodes_file.
 episodes:
@@ -12,8 +14,8 @@ episodes:
 
 # Downloaded NavGPT3 checkpoint directories, referenced as vla.checkpoint.
 checkpoints:
-  navgpt3-4b: /path/to/NavGPT3-4B
-  navgpt3-8b: /path/to/NavGPT3-8B
+  navgpt3-4b: /mnt/data/models/NavGPT3-4B
+  navgpt3-8b: /mnt/data/models/NavGPT3-8B
 
 # Optional: Codex CLI used by the Codex runtime, when newer than the SDK's bundled one.
 # codex_bin: /path/to/codex
@@ -22,4 +24,5 @@ checkpoints:
 # relative to the repository root).
 # python:
 #   environment: .envs/habitat/bin/python
+#   # For environment.backend: habitat_gs, use a Python with Habitat-GS installed.
 #   vla: .envs/vla/bin/python

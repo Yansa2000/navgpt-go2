@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import requests
+from navgpt.timing import requests
 
 from .config import has_places, RunConfig, needs_vla
 from .prompts import build_briefing_for, first_prompt_for
@@ -98,7 +98,7 @@ class EventSink:
     def __init__(self, traj_path: Path) -> None:
         traj_path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = traj_path.open("w")
-        self._t0 = time.time()
+        self._t0 = time.perf_counter()
         self.tool_calls: dict[str, int] = {}
         self.last_step_result: dict[str, Any] | None = None
         self.api_error: str | None = None
@@ -106,9 +106,19 @@ class EventSink:
         self.ablation_error = None
         self.initial_rollout = None
         self.planner_turns = PlannerTurnCounter()
+        self._timing_wait = None
 
     def emit(self, kind: str, payload: dict[str, Any]) -> None:
+        from navgpt.timing import Span, current
+        if kind in ("tool_use", "result", "driver_error") and self._timing_wait is not None:
+            self._timing_wait.finish()
+            self._timing_wait = None
+        if kind in ("assistant_text", "thinking") and payload.get("text") and self._timing_wait is not None:
+            self._timing_wait.attributes.setdefault("first_visible_event_s", time.perf_counter() - self._timing_wait.start if self._timing_wait.enabled else 0)
         self.planner_turns.observe(kind, payload)
+        if kind == "system_init" or (kind == "tool_result" and not self.planner_turns.pending):
+            if self._timing_wait is None:
+                self._timing_wait = Span("planner.response_wait", "response_wait", includes="queue/model/network/SDK; not pure inference")
         if kind == "tool_use":
             short = str(payload.get("name", "")).rsplit("__", 1)[-1]
             self.tool_calls[short] = self.tool_calls.get(short, 0) + 1
@@ -133,7 +143,8 @@ class EventSink:
                 # later turns are just the session unwinding
                 self.api_error = str(payload.get("text") or "").strip()[:300]
         self._fh.write(
-            json.dumps({"t": round(time.time() - self._t0, 2), "kind": kind, **payload})
+            json.dumps({"t": round(time.perf_counter() - self._t0, 2), "kind": kind,
+                        "trace_id": (current() or {}).get("trace_id"), **payload})
             + "\n"
         )
         self._fh.flush()  # a live tail -f must see every event as it happens
@@ -159,9 +170,18 @@ class EventSink:
 
     @property
     def elapsed(self) -> float:
-        return time.time() - self._t0
+        return time.perf_counter() - self._t0
+
+    def mark_first_stream_delta(self, source: str) -> None:
+        wait = self._timing_wait
+        if wait is not None and wait.enabled:
+            wait.attributes.setdefault("first_visible_stream_delta_s", time.perf_counter() - wait.start)
+            wait.attributes.setdefault("first_stream_source", source)
 
     def close(self) -> None:
+        if self._timing_wait is not None:
+            self._timing_wait.finish()
+            self._timing_wait = None
         self._fh.close()
 
 
@@ -412,7 +432,7 @@ def preflight(cfg: RunConfig) -> dict[str, Any]:
     episode then scores SR=0 and the run looks like a navigation failure
     rather than a config failure, which is why every check below is mandatory.
     """
-    if cfg.planner_runtime not in ("claude", "codex"):
+    if cfg.planner_runtime not in ("claude", "codex", "openai_compatible"):
         raise PreflightError("unknown Planner runtime: " + cfg.planner_runtime)
     report: dict[str, Any] = {}
 
@@ -448,10 +468,11 @@ def preflight(cfg: RunConfig) -> dict[str, Any]:
         raise PreflightError("Environment dataset {!r} does not match {!r}".format(health["dataset"], cfg.dataset))
     cfg.dataset_info = {key: health.get(key) for key in (
         "dataset", "split", "languages", "roles", "dataset_fingerprint",
-        "episode_count", "gt_covered", "episode_sources", "gt_sources", "caliber")}
-    # nDTW needs dense ground truth for every episode; a gap would silently score
-    # as missing values, so refuse the run instead.
-    if (not health.get("blind") and health.get("gt_covered") is not None
+        "episode_count", "gt_covered", "episode_sources", "gt_sources", "caliber",
+        "require_dense_gt")}
+    # Benchmark runs require complete dense GT by default. Explicit custom
+    # no-GT runs retain goal/task metrics and report nDTW/sDTW as unavailable.
+    if (cfg.require_dense_gt and not health.get("blind") and health.get("gt_covered") is not None
             and health["gt_covered"] < health["episode_count"]):
         raise PreflightError("dense ground truth covers {} of {} episodes; check "
                              "dataset.gt_split / gt_file".format(health["gt_covered"],
@@ -514,7 +535,10 @@ def preflight(cfg: RunConfig) -> dict[str, Any]:
     report["mcp_tools"] = sorted(tools)
 
     # 3. model actually authorized (cheap call)
-    if cfg.planner_runtime == "codex":
+    if cfg.planner_runtime == "openai_compatible":
+        from .runtimes.openai_compatible import probe_model
+        report["model"] = probe_model(cfg)
+    elif cfg.planner_runtime == "codex":
         from .runtimes.codex import probe_model
         report["model"] = probe_model(cfg)
     else:
@@ -738,7 +762,9 @@ def mcp_env_for(cfg: RunConfig, live_dir: Path | None,
                    episode_id: str | None = None,
                    instruction: str | None = None,
                    labels_path: Path | None = None) -> dict[str, str]:
+    from navgpt.timing import child_env
     env = {
+        **child_env(),
         "NAVGPT_INTERFACE_VARIANT": cfg.interface_variant,
         "NAVGPT_CAPABILITY_BUNDLE": cfg.capability_bundle,
         "NAVGPT_REVIEW_EVERY": str(cfg.review_every),
@@ -776,6 +802,26 @@ def mcp_env_for(cfg: RunConfig, live_dir: Path | None,
 
 
 async def run_episode(adapter, cfg: RunConfig, index: int, run_dir: Path) -> dict[str, Any]:
+    import uuid
+    from navgpt.timing import Span, trace_context, collect
+    trace_id = uuid.uuid4().hex
+    started_at = time.time()
+    record = None
+    with trace_context(trace_id):
+        try:
+            with Span("episode", "episode", index=index):
+                record = await _run_episode(adapter, cfg, index, run_dir)
+        finally:
+            # Best effort also on cancellation/error; never mask the real error.
+            try:
+                timing = collect(trace_id, run_dir / "timing" / ("episode_{}.json".format(index)))
+            except OSError:
+                timing = {"trace_id": trace_id, "error": "timing output unavailable"}
+    record.update(trace_id=trace_id, started_at_unix=started_at, finished_at_unix=time.time(), timing=timing)
+    return record
+
+
+async def _run_episode(adapter, cfg: RunConfig, index: int, run_dir: Path) -> dict[str, Any]:
     url = cfg.env_url
 
     # Place the episode: stage the index, then commit. Blocking HTTP rides
@@ -808,6 +854,14 @@ async def run_episode(adapter, cfg: RunConfig, index: int, run_dir: Path) -> dic
 
     briefing = build_briefing_for(cfg.condition, instruction, cfg.step_budget,
                                   move_routes=cfg.move_routes)
+    if ep.get("task_type") in ("route", "patrol"):
+        briefing += ("\n\nLONG ROUTE TASK: The instruction can require several VLA calls. "
+                     "A per-call step cap is not arrival. Continue unfinished clauses. "
+                     "Exploration needed to complete the instructed route is allowed. "
+                     "For patrol, visit the full circuit before returning to the start; "
+                     "being at the start without a circuit is not success. "
+                     "Use your observed map and remembered start to check progress. "
+                     "Judge only from observations, never assume the VLA halt completed the task.")
     if cfg.interface_variant != 'standard':
         briefing = ablation_briefing(expected_tools(cfg.condition, cfg.capability_bundle),
                                      instruction)
@@ -980,6 +1034,7 @@ async def run_episode(adapter, cfg: RunConfig, index: int, run_dir: Path) -> dic
             "end_reason": last.get("end_reason"),
             "cost_usd": outcome.cost_usd,
             "usage": outcome.usage,
+            **({"cost_estimate": outcome.extra["cost_estimate"]} if "cost_estimate" in outcome.extra else {}),
             "review": sink.review,
             "initial_rollout": sink.initial_rollout,
             **place_stats,

@@ -44,8 +44,19 @@ class RunConfig:
     shard: tuple[int, int] | None = None
     """(index, count): run every count-th selected episode starting at index."""
     planner_runtime: str = "claude"
-    """Planner provider adapter: "claude" (Claude Agent SDK) or "codex" (Codex SDK)."""
+    """Planner adapter: claude, codex, or openai_compatible (Chat Completions)."""
     model: str = DEFAULT_MODEL
+    base_url: str = "http://127.0.0.1:8001/v1"
+    api_key_env: str | None = None
+    request_timeout_s: float = 120.0
+    max_tokens: int = 2048
+    temperature: float = 0.2
+    image_max_edge: int = 448
+    context_budget_tokens: int = 48000
+    context_recent_turns: int = 6
+    context_memory_chars: int = 12000
+    require_dense_gt: bool = True
+    extra_body: dict = field(default_factory=dict)
     env_url: str = "http://127.0.0.1:9200"
     vla_url: str = "http://127.0.0.1:8000"
     verb_prefix: str = "r2rce"
@@ -56,7 +67,8 @@ class RunConfig:
     episode_timeout: int = 2400
     max_budget_usd: float | None = 5.0
     """Per-episode USD ceiling for the Claude runtime. None disables it; the
-    Codex runtime reports no cost and requires None."""
+    Codex estimates cost from user-supplied rates but cannot enforce a USD cap;
+    Codex and OpenAI-compatible runtimes require None."""
 
     # ── tool surface ──
     tools: list = field(default_factory=list)

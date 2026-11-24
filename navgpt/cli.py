@@ -95,6 +95,9 @@ def _report(check, *args, **kwargs) -> int:
 
 
 def _runtime(cfg):
+    if cfg.planner_runtime == "openai_compatible":
+        from .planner.runtimes.openai_compatible import OpenAICompatiblePlannerRuntime
+        return OpenAICompatiblePlannerRuntime()
     if cfg.planner_runtime == "codex":
         from .planner.runtimes.codex import CodexPlannerRuntime
         return CodexPlannerRuntime()
@@ -122,7 +125,9 @@ def main(argv=None) -> int:
                 options["dataset"], options["data_root"], options["scene_root"],
                 split=options["split"], episodes_file=options["episodes_file"],
                 gt_split=options["gt_split"], gt_file=options["gt_file"],
-                languages=options["languages"], roles=options["roles"])
+                languages=options["languages"], roles=options["roles"],
+                backend=options["backend"], scene_dataset_config=options["scene_dataset_config"],
+                require_dense_gt=options["config"]["require_dense_gt"])
 
         if args.command == "check-checkpoint":
             from .vla.checkpoint import validate_checkpoint

@@ -12,6 +12,7 @@ from ..config import RunConfig
 from ..runner import (EpisodeContext, EventSink, PreflightError, SessionOutcome,
                       expected_tools, mcp_launch, throttle_tag)
 from ..turns import TURN_UNIT
+from .codex_pricing import CODEX_USD_PER_MILLION, estimate_codex_cost
 
 
 def validate_config(cfg: RunConfig) -> None:
@@ -98,7 +99,8 @@ class CodexPlannerRuntime:
         return {"planner_runtime": self.name, "inherent": {
             "sdk_version": version("openai-codex"), "auth": "local Codex account",
             "service_tier": os.environ.get("NAVGPT_CODEX_SERVICE_TIER", "inherited"),
-            "cost_usd": "unavailable", "turn_unit": TURN_UNIT}}
+            "cost_usd": "estimate_from_user_supplied_rates",
+            "usd_per_million_tokens": dict(CODEX_USD_PER_MILLION), "turn_unit": TURN_UNIT}}
 
     async def run(self, ctx: EpisodeContext, sink: EventSink) -> SessionOutcome:
         from openai_codex import AsyncCodex, ApprovalMode, CodexConfig, Sandbox
@@ -146,6 +148,8 @@ class CodexPlannerRuntime:
             try:
                 with (ctx.workdir / "raw.jsonl").open("w") as raw:
                     async for event in turn.stream():
+                        if event.method.endswith("/delta") or event.method.endswith("Delta"):
+                            sink.mark_first_stream_delta(event.method)
                         payload = event.payload.model_dump(mode="json", by_alias=True) if hasattr(event.payload, "model_dump") else event.payload.params
                         raw.write(json.dumps({"type": event.method, "msg": _scrub(payload)}) + '\n')
                         raw.flush()
@@ -196,9 +200,16 @@ class CodexPlannerRuntime:
             subtype = "codex_error"
         if error and throttle_tag(error):
             error = throttle_tag(error)
-        normalized = {"input_tokens": max(0, usage.get("inputTokens", 0) - usage.get("cachedInputTokens", 0)),
-                      "output_tokens": usage.get("outputTokens", 0),
-                      "cache_read_input_tokens": usage.get("cachedInputTokens", 0)}
-        return SessionOutcome(turns=sink.planner_turns.count, cost_usd=None, usage=normalized, error=error,
+        normalized = {}
+        if usage.get("inputTokens") is not None:
+            normalized["input_tokens"] = max(0, usage["inputTokens"] - usage.get("cachedInputTokens", 0))
+        if usage.get("outputTokens") is not None:
+            normalized["output_tokens"] = usage["outputTokens"]
+        if usage.get("cachedInputTokens") is not None:
+            normalized["cache_read_input_tokens"] = usage["cachedInputTokens"]
+        cost_estimate = estimate_codex_cost(normalized)
+        return SessionOutcome(turns=sink.planner_turns.count, cost_usd=cost_estimate["total_usd"],
+                              usage=normalized, error=error,
                               subtype=subtype, extra={"thread_id": thread.id,
-                              "turn_unit": TURN_UNIT, "codex_usage": usage})
+                              "turn_unit": TURN_UNIT, "codex_usage": usage,
+                              "cost_estimate": cost_estimate})
