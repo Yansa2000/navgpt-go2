@@ -315,6 +315,7 @@ class ClaudePlannerRuntime:
                         raise delivery.exception()
 
                     if (not ctx.user_messages or (sink.last_step_result or {}).get('ended')
+                            or (ctx.max_turns is not None and sink.planner_turns.count >= ctx.max_turns)
                             or getattr(result_msg, 'subtype', None) != 'success'
                             or throttle_tag(str(getattr(result_msg, 'result', '') or ''))):
                         break

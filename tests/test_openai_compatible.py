@@ -54,7 +54,10 @@ class CompatibleTests(unittest.TestCase):
             runtime.validate_config(cfg)
 
     def test_retry_config(self):
-        cfg = load('configs/experiments/go2.yaml').run_config()
+        settings = load('configs/experiments/go2.example.yaml')
+        settings.data['planner'].update(runtime='openai_compatible', model='test-model',
+                                        request_max_retries=3, request_retry_delay_s=1., request_timeout_s=120.)
+        cfg = settings.run_config()
         self.assertEqual(cfg.request_max_retries, 3)
         self.assertEqual(cfg.request_retry_delay_s, 1.0)
         self.assertEqual(cfg.request_timeout_s, 120.0)

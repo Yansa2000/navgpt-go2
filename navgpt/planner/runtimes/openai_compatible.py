@@ -192,7 +192,7 @@ class OpenAICompatiblePlannerRuntime:
                     client = await clients.enter_async_context(httpx.AsyncClient(**client_options(cfg)))
                     with (ctx.workdir / "raw.jsonl").open("w") as raw:
                         # Retry inference transport failures, never navigation actions.
-                        for _ in (count() if ctx.max_turns is None else range(ctx.max_turns)):
+                        for response_index in (count() if ctx.max_turns is None else range(ctx.max_turns)):
                             if ctx.user_messages:
                                 while (message := ctx.user_messages.poll()) is not None:
                                     messages.append({'role': 'user', 'content': message['text']})
@@ -292,6 +292,8 @@ class OpenAICompatiblePlannerRuntime:
                                                       extra={"turn_unit": TURN_UNIT})
                             if not calls:
                                 if ctx.user_messages and not (sink.last_step_result or {}).get('ended'):
+                                    if ctx.max_turns is not None and response_index + 1 >= ctx.max_turns:
+                                        return SessionOutcome(turns=sink.planner_turns.count, usage=usage, subtype='error_max_turns')
                                     messages.append({'role': 'assistant', 'content': msg.get('content') or ''})
                                     message = await ctx.user_messages.receive(waiting=True)
                                     messages.append({'role': 'user', 'content': message['text']})

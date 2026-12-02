@@ -28,6 +28,14 @@ class ConversationTests(unittest.TestCase):
     def send(self, text, identity=None):
         return submit_message(self.root, text, 0, identity)
 
+    def test_user_reply_starts_another_planner_response(self):
+        self.sink.emit('assistant_text', {'text': '要去哪个门？'})
+        self.assertEqual(self.sink.planner_turns.count, 1)
+        self.send('左边的门')
+        self.inbox.acknowledge(self.inbox.poll())
+        self.sink.emit('assistant_text', {'text': '好的，去左边。'})
+        self.assertEqual(self.sink.planner_turns.count, 2)
+
     def test_queue_order_acknowledgment_and_idempotent_retries(self):
         first = self.send('走左边', 'a' * 32)
         second = self.send('先等一下')
@@ -138,3 +146,108 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual([e[1] for e in events if e[0] == 'turn'], ['开始', '等我确认，现在继续'])
         self.assertIn(('steer', '先不要移动'), events)
         self.assertIsNone(self.inbox.poll())
+
+    def test_claude_keeps_client_open_for_question_and_answer(self):
+        from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
+        from navgpt.planner.runtimes.claude import ClaudePlannerRuntime
+        prompts = []
+        sink, inbox = self.sink, self.inbox
+
+        class Client:
+            def __init__(self, **kwargs):
+                pass
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                pass
+            async def get_mcp_status(self):
+                return dict(mcpServers=[dict(name='env', status='connected')])
+            async def query(self, prompt):
+                prompts.append(prompt)
+            async def receive_response(self):
+                if len(prompts) == 1:
+                    yield AssistantMessage(content=[TextBlock(text='你指的是左边的门吗？')], model='test')
+                    submit_message(inbox.directory, '是的', 0)
+                else:
+                    sink.last_step_result = {'ended': True, 'episode_over': True}
+                yield ResultMessage(subtype='success', duration_ms=1, duration_api_ms=1,
+                                    is_error=False, num_turns=1, session_id='same-session')
+
+        ctx = EpisodeContext('system', '开始', 'test', None, None, {}, None, [], {}, self.root, 30, self.inbox)
+        adapter = ClaudePlannerRuntime()
+        async def exercise():
+            with patch('claude_agent_sdk.ClaudeSDKClient', Client), patch.object(adapter, '_options', return_value=None):
+                return await asyncio.wait_for(adapter.run(ctx, self.sink), 3)
+        self.assertIsNone(asyncio.run(exercise()).error)
+        self.assertEqual(prompts, ['开始', '是的'])
+        self.assertIsNone(self.inbox.poll())
+
+    def test_openai_question_and_active_input_preserve_history_and_withhold_old_action(self):
+        import contextlib
+        import httpx
+        from mcp.types import CallToolResult, TextContent
+        from navgpt.planner.config import RunConfig
+        from navgpt.planner.runtimes import openai_compatible as runtime
+
+        for mode in ('question', 'during_inference'):
+            with self.subTest(mode=mode):
+                requests, actions = [], []
+                inbox = self.inbox
+                class Session:
+                    def __init__(self, *args, **kwargs):
+                        pass
+                    async def __aenter__(self):
+                        return self
+                    async def __aexit__(self, *args):
+                        pass
+                    async def initialize(self):
+                        pass
+                    async def list_tools(self):
+                        return SimpleNamespace(tools=[SimpleNamespace(name=name, description='', inputSchema={})
+                                                      for name in ('observe_forward', 'terminate_episode')])
+                    async def call_tool(self, name, arguments, **kwargs):
+                        actions.append(name)
+                        return CallToolResult(content=[TextContent(type='text', text=json.dumps(
+                            {'ended': True, 'stop_confirmed': True}))])
+
+                @contextlib.asynccontextmanager
+                async def stdio(*args):
+                    yield None, None
+
+                async def handler(request):
+                    body = json.loads(request.content)
+                    requests.append(body)
+                    if len(requests) == 1:
+                        submit_message(inbox.directory, '取消任务', 0)
+                        message = {'role': 'assistant', 'content': '要去哪个门？'}
+                        if mode == 'during_inference':
+                            message['tool_calls'] = [dict(id='old', type='function', function=dict(
+                                name='observe_forward', arguments='{}'))]
+                    elif len(requests) == 2:
+                        self.assertEqual(body['messages'][-1], {'role': 'user', 'content': '取消任务'})
+                        self.assertTrue(any(m.get('role') == 'assistant' for m in body['messages']))
+                        message = dict(role='assistant', content='好的，停止任务。', tool_calls=[dict(
+                            id='stop', type='function', function=dict(name='terminate_episode', arguments='{}'))])
+                    else:
+                        message = dict(role='assistant', content='任务已停止')
+                    return httpx.Response(200, json={'choices': [{'message': message, 'finish_reason': 'stop'}]})
+
+                client = httpx.AsyncClient
+                def create_client(**kwargs):
+                    return client(**kwargs, transport=httpx.MockTransport(handler))
+
+                cfg = RunConfig(platform='go2', planner_runtime='openai_compatible', max_budget_usd=None)
+                adapter = runtime.OpenAICompatiblePlannerRuntime()
+                adapter.prepare(cfg)
+                ctx = EpisodeContext('system', '开始', 'test', 8, None, {}, None, [], {}, self.root, 30, inbox)
+                self.sink.last_step_result = None
+                async def exercise():
+                    with patch('mcp.ClientSession', Session), patch('mcp.client.stdio.stdio_client', stdio), \
+                            patch.object(runtime, 'expected_tools', return_value=['observe_forward', 'terminate_episode']), \
+                            patch.object(runtime.httpx, 'AsyncClient', side_effect=create_client):
+                        return await asyncio.wait_for(adapter.run(ctx, self.sink), 3)
+                outcome = asyncio.run(exercise())
+                self.assertIsNone(outcome.error)
+                self.assertEqual(actions, ['terminate_episode'])
+                self.assertEqual(len(requests), 3)
+                self.assertIsNone(inbox.poll())

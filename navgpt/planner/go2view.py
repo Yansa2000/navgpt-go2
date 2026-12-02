@@ -364,7 +364,7 @@ JS = r"""
 (()=>{
 const $=id=>document.getElementById(id), endpoint=window.go2Endpoint;
 let paused=false, data=null, selected=null, nodeId=null, version=null;
-let instructionRound=null, submitting=false, submittedRound=null, chatInstruction=null, chatCount=0, displayedFrame=null;
+let instructionRound=null, submitting=false, submittedRound=null, chatCount=0, displayedFrame=null;
 let interruptRound=null,pendingMessageId=null,pendingMessageText=null,chatVersion=null;
 let evaluationVersion=null;const verifying=new Set();
 function detail(call){$('gdetail').textContent=JSON.stringify({sequence:call.sequence,tool:call.name,input:call.input,status:call.status,duration_s:call.duration,result:call.result},null,2);}
@@ -394,14 +394,14 @@ function renderChat(d){
  const nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<30;
  function message(role,text,t){
   const bubble=document.createElement('article'), label=document.createElement('small'), body=document.createElement('p');
-  bubble.className='gmessage'+(role==='用户'?' gmessage-user':role==='任务异常'?' gmessage-error':'');
+  bubble.className='gmessage'+(role.startsWith('用户')?' gmessage-user':role==='任务异常'?' gmessage-error':'');
   label.textContent=t==null?role:`${role} · ${Number(t).toFixed(1)} s`;
   body.textContent=text;bubble.append(label,body);log.append(bubble);
  }
- const nextChatVersion=JSON.stringify([user,d.notes]);
+ const nextChatVersion=JSON.stringify([user,d.notes,!!d.finished]);
  if(chatVersion!==nextChatVersion){
   chatVersion=nextChatVersion;
-  log.replaceChildren();chatInstruction=user;chatCount=0;
+  log.replaceChildren();chatCount=0;
   if(user)message('用户',user);
  }
  const roles={driver_error:'任务异常',manual_takeover:'人工接管',user_instruction:'用户',user_message:'用户',user_message_pending:d.finished?'用户（会话已结束，未送达）':'用户（等待送达）',instruction_interrupted:'指令终止'};
@@ -535,7 +535,7 @@ async function submitInstruction(finish){
  submitting=true;button.disabled=true;finishButton.disabled=true;input.readOnly=true;status.textContent='';
  try{
   if(chatting&&instruction!==pendingMessageText){pendingMessageId=null;pendingMessageText=instruction}
-  const payload=chatting?{text:instruction,instruction_round:round,message_id:pendingMessageId||(pendingMessageId=crypto.randomUUID().replaceAll('-',''))}:finish?{finish:true,instruction_round:round}:{instruction,instruction_round:round};
+  const payload=chatting?{text:instruction,instruction_round:round,message_id:pendingMessageId||(pendingMessageId=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join(''))}:finish?{finish:true,instruction_round:round}:{instruction,instruction_round:round};
   const response=await fetch(endpoint+(chatting?'/message':'/instruction'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
   const reply=await response.json();
   if(!response.ok)throw Error(reply.error||'提交失败');

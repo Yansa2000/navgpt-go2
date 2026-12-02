@@ -423,6 +423,51 @@ class Go2PlannerTests(unittest.TestCase):
                     patch('navgpt.robot.monitor.record_once', new_callable=AsyncMock):
                 asyncio.run(exercise(Path(directory), preflight, call))
 
+    def test_running_user_messages_do_not_restart_or_revoke_task(self):
+        from navgpt.planner.conversation import submit_message
+        from navgpt.planner.runner import SessionOutcome
+        contexts = []
+        rpcs = []
+        class Adapter:
+            def prepare(self, cfg): pass
+            def describe(self, ctx): return {}
+            async def run(self, ctx, sink):
+                contexts.append(ctx)
+                sink.emit('assistant_text', {'text': '你说的是左边的门吗？'})
+                message = await ctx.user_messages.receive(waiting=True)
+                ctx.user_messages.acknowledge(message)
+                sink.emit('assistant_text', {'text': '收到，前往左边的门。'})
+                return SessionOutcome()
+        def call(cfg, fn, inputs=None):
+            rpcs.append(fn)
+            return dict(stop_confirmed=True)
+        async def exercise(cfg):
+            pending = asyncio.create_task(task.run(Adapter(), cfg))
+            for _ in range(200):
+                paths = list(Path(cfg.output_root).rglob('task.json'))
+                if paths and json.loads(paths[0].read_text()).get('awaiting_user'):
+                    path = paths[0]
+                    break
+                await asyncio.sleep(.01)
+            else:
+                self.fail('Planner did not wait for a reply')
+            self.assertNotIn('terminate_episode', rpcs)
+            self.assertNotIn('resume_task', rpcs)
+            submit_message(path.parent, '是的，左边的门', 0)
+            result = await asyncio.wait_for(pending, 3)
+            self.assertNotIn('error', result)
+            self.assertEqual(len(contexts), 1)
+            self.assertEqual(rpcs.count('begin_task'), 1)
+            self.assertEqual(rpcs.count('terminate_episode'), 1)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(task, 'preflight', return_value={}), \
+                patch.object(task, 'call', side_effect=call), \
+                patch('navgpt.robot.monitor.record_once', new_callable=AsyncMock), \
+                patch('builtins.print'):
+            cfg = self.cfg()
+            cfg.output_root = directory
+            asyncio.run(exercise(cfg))
+
     def test_browser_interrupt_stops_robot_before_planner_cleanup_and_waits_for_confirmation(self):
         from navgpt.planner.go2view import request_interrupt, submit_instruction
 

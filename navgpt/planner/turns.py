@@ -1,8 +1,8 @@
-"""Count Planner responses separated by environment feedback, across providers.
+"""Count Planner responses separated by user/environment feedback, across providers.
 
 The initial response to the episode input counts once. After each completed
 environment-result batch, the next nonempty Planner response counts once.
-Text/thinking/tool blocks in that response are grouped; parallel tool calls and
+User replies also start a new response. Text/thinking/tool blocks in that response are grouped; parallel tool calls and
 their results do not multiply turns. A final response to STOP's result counts.
 Token accounting, streaming chunks, and activity while awaiting tools do not.
 """
@@ -19,6 +19,10 @@ class PlannerTurnCounter:
         self.pending = set()
 
     def observe(self, kind, payload):
+        if kind == 'user_message':
+            if not self.pending:
+                self.awaiting_response = True
+            return
         if kind == 'tool_result':
             self.pending.discard(payload.get('tool_use_id'))
             if not self.pending:

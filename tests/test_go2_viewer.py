@@ -356,7 +356,7 @@ class Element {
 const elements={}, document={getElementById:id=>elements[id]||(elements[id]=new Element()),createElement:()=>new Element(),createElementNS:()=>new Element()};
 const state={meta:{instruction:'前往门口'},calls:[{sequence:1,id:'a',name:'navigate_relative',input:{distance_m:2},t:1,status:'执行中',result:[]}],notes:[{kind:'assistant_text',text:'前进',t:2},{kind:'assistant_text',text:'停下',t:3}],state:{places:[{id:0,xy:[0,0],kind:'start',keyframe:'keyframe_4.png'}],pose:{x:1,y:0,yaw:0},trajectory:[[0,0],[1,0]],recorded_at:100,frame_age_s:.1,max_age_s:.3,navigation_valid:true},result:{},camera_version:'1',server_time:100};
 let schedule, posted, postedUrl;
-const context={crypto:{randomUUID:()=> 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'},document,window:{go2Endpoint:'run/go2/task/task1'},fetch:async(url,options)=>{
+const context={crypto:{getRandomValues:values=>values.fill(170)},document,window:{go2Endpoint:'run/go2/task/task1'},fetch:async(url,options)=>{
  if(url.endsWith('/message')||url.endsWith('/instruction')||url.endsWith('/interrupt')||url.endsWith('/verification')){postedUrl=url;posted=JSON.parse(options.body);return {ok:true,json:async()=>({accepted:true})}}
  return {ok:true,json:async()=>state};
 },setTimeout:fn=>{schedule=fn},console};

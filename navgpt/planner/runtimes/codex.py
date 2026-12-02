@@ -204,6 +204,9 @@ class CodexPlannerRuntime:
                     if delivery:
                         delivery.cancel()
                         await asyncio.gather(delivery, return_exceptions=True)
+                if (ctx.user_messages and not (sink.last_step_result or {}).get('ended')
+                        and ctx.max_turns is not None and sink.planner_turns.count >= ctx.max_turns):
+                    limited = True
                 if (not ctx.user_messages or limited or error or not terminal
                         or terminal.get('status') != 'completed'
                         or (sink.last_step_result or {}).get('ended')):
@@ -212,7 +215,7 @@ class CodexPlannerRuntime:
                 prompt = message['text']
                 ctx.user_messages.acknowledge(message)
                 terminal = None
-        truncated = limited and terminal is not None and terminal.get("status") == "interrupted"
+        truncated = limited and terminal is not None and terminal.get("status") in ("interrupted", "completed")
         subtype = "error_max_turns" if truncated else "success"
         if not terminal:
             error = error or "Codex stream ended without turn/completed"

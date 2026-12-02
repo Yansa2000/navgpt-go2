@@ -1,7 +1,6 @@
 """Durable browser messages shared by Go2 planner backends."""
 import asyncio
 import json
-from pathlib import Path
 import re
 import time
 import uuid
