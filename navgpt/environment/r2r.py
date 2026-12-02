@@ -40,6 +40,8 @@ import zlib
 
 from pathlib import Path
 
+from navgpt.places import derive_places, place_route
+
 import numpy as np
 
 from .datasets import load_episode_set
@@ -149,9 +151,7 @@ DEFAULTS = {
     "map_margin_m": 1.5,
     "map_min_span_m": 6.0,
     # ── the place graph (see _derive_places) ──
-    # Spacing between places: small enough that a place usually lands within the
-    # 3 m success radius of a near-miss endpoint, the case the graph exists to
-    # rescue.
+    # Minimum separation for automatic turn nodes; straight travel adds none.
     "place_spacing_m": 2.5,
     # Arrival radius for "I am back at a place I know", as a fraction of spacing.
     # BOOKKEEPING ONLY: node count is the same at 0.6 / 0.8 / 0.99, so this does
@@ -161,7 +161,7 @@ DEFAULTS = {
     # never exceed 0.29 m), so the transition moves `current` without recording an
     # edge — joining the ends would assert connectivity never demonstrated.
     "place_jump_m": 0.5,
-    "place_max_nodes": 64,
+    "place_max_nodes": 0,  # critical places retain stable IDs without a hard cap
 }
 
 
@@ -199,96 +199,10 @@ def _ndtw(path, gt, threshold):
 # semantics. It discloses nothing a robot with wheel encoders would not know.
 
 
-def _derive_places(path, spacing_m=2.5, snap_frac=0.6, jump_m=0.5, max_nodes=64):
-    """Derive the place graph from an agent path. Pure function, no simulator.
-
-    Nodes are DERIVED, never stored, because ``_agent_path`` is append-only within
-    an episode: the graph is a function of the path, so there is no per-episode
-    state to reset and a VLA rollout's teleport hops build it for free.
-
-    Two invariants hold, and both are load-bearing:
-
-    * **Prefix stability.** Node *k* is created by a predicate over ``path[:i+1]``
-      alone, and nodes are immutable and append-only, so the node list from a
-      later call is always a prefix-extension of an earlier one — an id never
-      means two different places within one episode.
-      FOUR CHANGES WOULD BREAK IT AND MUST NOT BE MADE: a centred or lookahead
-      window in the creation test; a centroid or merge pass; any threshold that
-      depends on the finished graph; or hiding a node from the listing on a
-      property that changes over time (an id the agent has already used must keep
-      working).
-    * **Coverage.** Every path point is within ``spacing_m`` of some node — either
-      the nearest was already close enough, or a node was created at that very
-      point. Consequence: *replaying recorded points can never create a node*, so
-      a retrace is graph-neutral by construction.
-
-    ``jump_m`` suppresses edges across teleports. Real movement primitives never
-    exceed 0.29 m per recorded point; a ``go_back_to_waypoint`` warp shows up as a
-    single long segment. Joining its ends would assert a walkable connection that was never
-    demonstrated, so the transition still moves ``current`` but records no edge.
-
-    Returns ``{"nodes": [...], "edges": [...], "current": id}`` where each node is
-    ``{"id", "position", "visits", "path_index"}`` and each edge is
-    ``{"a", "b", "arc_m", "span"}`` — ``span`` being the path-index range of the
-    shortest traversal observed for that pair, which is what lets a retrace replay
-    real points instead of cutting a chord through a wall.
-    """
-    if not path:
-        return {"nodes": [], "edges": [], "current": None}
-
-    def xz(a, b):
-        return math.hypot(float(a[0]) - float(b[0]), float(a[2]) - float(b[2]))
-
-    spacing = float(spacing_m)
-    snap = float(snap_frac) * spacing
-    jump = float(jump_m)
-
-    nodes = [{"id": 0, "position": list(map(float, path[0])), "visits": 1,
-              "path_index": 0}]
-    edges = {}
-    current = 0
-    left_index = 0          # where the robot left `current`
-    arc = 0.0
-    clean = True            # no teleport warp since leaving `current`
-
-    def link(a, b, length, span):
-        key = (a, b) if a < b else (b, a)
-        prev = edges.get(key)
-        # Keep the SHORTEST traversal ever seen for a pair: that is what makes
-        # routing beat naive retracing.
-        if prev is None or length < prev["arc_m"]:
-            edges[key] = {"arc_m": round(float(length), 3), "span": list(span)}
-
-    for i in range(1, len(path)):
-        seg = xz(path[i - 1], path[i])
-        arc += seg
-        if seg > jump:
-            clean = False
-
-        best, best_d = None, None
-        for n in nodes:
-            d = xz(path[i], n["position"])
-            if best_d is None or d < best_d:
-                best, best_d = n, d
-
-        if best_d <= snap and best["id"] != current:
-            if clean:
-                link(current, best["id"], arc, (left_index, i))
-            best["visits"] += 1
-            current, left_index, arc, clean = best["id"], i, 0.0, True
-        elif best_d > spacing and len(nodes) < int(max_nodes):
-            new = {"id": len(nodes), "position": list(map(float, path[i])),
-                   "visits": 1, "path_index": i}
-            nodes.append(new)
-            if clean:
-                link(current, new["id"], arc, (left_index, i))
-            current, left_index, arc, clean = new["id"], i, 0.0, True
-
-    return {
-        "nodes": nodes,
-        "edges": [{"a": a, "b": b, **v} for (a, b), v in sorted(edges.items())],
-        "current": current,
-    }
+def _derive_places(path, spacing_m=2.5, snap_frac=0.6, jump_m=0.5, max_nodes=0,
+                   semantic_indices=()):
+    return derive_places(path, spacing_m, snap_frac, jump_m, max_nodes,
+                         turn_deg=45, semantic_indices=semantic_indices, details=True)
 
 
 def _map_up_words(up_deg):
@@ -330,40 +244,13 @@ def _relative_turn(dx, dz, heading_rad):
 
 
 def _place_route(graph, start_id, goal_id):
-    """Cheapest walked route between two places: Dijkstra over edge arcs.
-
-    Returns ``(ids, metres)`` or ``(None, None)`` if the goal is unreachable —
-    which happens exactly when every path between them ran through a teleport
-    warp whose edge was suppressed, and refusing is then the honest answer.
-    """
-    if start_id == goal_id:
-        return [start_id], 0.0
-    adj = {}
-    for e in graph["edges"]:
-        adj.setdefault(e["a"], []).append((e["b"], e["arc_m"]))
-        adj.setdefault(e["b"], []).append((e["a"], e["arc_m"]))
-    dist = {start_id: 0.0}
-    prev = {}
-    seen = set()
-    while True:
-        node = min((n for n in dist if n not in seen), key=lambda n: dist[n],
-                   default=None)
-        if node is None:
+    route, length = place_route(graph, start_id, goal_id)
+    if start_id == graph['current']:
+        if not graph.get('current_clean', True):
             return None, None
-        if node == goal_id:
-            break
-        seen.add(node)
-        for nxt, w in adj.get(node, ()):
-            if nxt in seen:
-                continue
-            if nxt not in dist or dist[node] + w < dist[nxt]:
-                dist[nxt] = dist[node] + w
-                prev[nxt] = node
-    route = [goal_id]
-    while route[-1] != start_id:
-        route.append(prev[route[-1]])
-    route.reverse()
-    return route, round(dist[goal_id], 3)
+        if length is not None:
+            length = round(length + graph.get('current_arc_m', 0.0), 3)
+    return route, length
 
 
 # ── minimal PNG encoder (stdlib only) ──
@@ -719,6 +606,7 @@ class R2RCEEnv:
         self._done = False
         self._collisions = 0
         self._agent_path = []
+        self._semantic_places = []
         # Teleport fallbacks are the only way turn_angle_deg affects a
         # VLA-driven episode; both counts are reported with the metrics.
         self._teleports = 0
@@ -1008,6 +896,7 @@ class R2RCEEnv:
             self._teleports = 0
             self._teleport_fallbacks = 0
             self._agent_path = [list(map(float, pos))]
+            self._semantic_places = []
             # a new episode may be a new scene; drop the accumulated colour map
             self._cmap_sum = None
             self._cmap_n = None
@@ -2114,7 +2003,30 @@ class R2RCEEnv:
                               spacing_m=float(cfg["place_spacing_m"]),
                               snap_frac=float(cfg["place_snap_frac"]),
                               jump_m=float(cfg["place_jump_m"]),
-                              max_nodes=int(cfg["place_max_nodes"]))
+                              max_nodes=int(cfg["place_max_nodes"]),
+                              semantic_indices=self._semantic_places)
+
+    @on_sim_thread
+    def create_place(self):
+        """Pin a Planner-observed landmark at the current recorded pose."""
+        with self._lock:
+            if self._ep is None or not self._agent_path:
+                return {"error": "no live episode or poses"}
+            if self._done:
+                return {"error": "episode already over"}
+            graph = self._graph()
+            here = self._agent_path[-1]
+            nearest = min(graph['nodes'], key=lambda n: math.hypot(
+                n['position'][0]-here[0], n['position'][2]-here[2]))
+            if math.hypot(nearest['position'][0]-here[0], nearest['position'][2]-here[2]) <= .75:
+                return {"place": nearest['id']}
+            index = len(self._agent_path)-1
+            if index not in self._semantic_places:
+                self._semantic_places.append(index)
+            node = next((n for n in self._graph()['nodes'] if n['path_index'] == index), None)
+            if node is None:
+                return {"error": "place node limit reached"}
+            return {"place": node['id']}
 
     def _place_xy(self, position):
         """World xz -> the agent-facing frame: metres east/north of the START.
@@ -2163,6 +2075,7 @@ class R2RCEEnv:
                     "xy": xy,
                     "position": [round(float(v), 3) for v in n["position"]],
                     "visits": n["visits"],
+                    "kind": n.get("kind"),
                     "straight_m": round(math.hypot(dx, dz), 2),
                     "route_m": route_m,
                     "route": route,
@@ -2181,8 +2094,7 @@ class R2RCEEnv:
                 "places": out,
                 "you_are_at_xy": self._place_xy(here),
                 # `current` is the edge-bookkeeping cursor, not "where you are":
-                # between the snap radius and the spacing there is a dead band in
-                # which no transition fires, so it can sit up to a spacing away.
+                # sparse nodes may be far away; the route includes the walked tail.
                 # The agent is told `nearest_place`, recomputed here, instead.
                 "nearest_place": nearest["id"] if nearest else None,
                 "nearest_place_m": nearest["straight_m"] if nearest else None,
@@ -2195,8 +2107,8 @@ class R2RCEEnv:
                          "degrees move() takes (positive = left)",
             }
             if len(out) <= 1:
-                res["note"] = ("places appear as you travel; you have not yet moved "
-                               "far enough from the start for a second one")
+                res["note"] = ("places mark the start, significant walking turns and "
+                               "landmarks recorded with annotate_node")
             return res
 
     @on_sim_thread
@@ -2268,7 +2180,9 @@ class R2RCEEnv:
             # Expand the route into the recorded points of each hop, oriented so
             # the replay runs in the direction of travel.
             path = self._agent_path
-            points = []
+            # Walk the entire tail back to the graph cursor before following edges.
+            # With sparse places, skipping this can cut across unrecorded ground.
+            points = list(reversed(path[graph['current_index']:]))
             for a, b in zip(route, route[1:]):
                 span = next((e["span"] for e in graph["edges"]
                              if {e["a"], e["b"]} == {a, b}), None)

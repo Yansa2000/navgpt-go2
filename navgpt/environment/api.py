@@ -211,6 +211,13 @@ def _places(env, inputs):
     return out
 
 
+def _create_place(env, inputs):
+    out = env.create_place()
+    if "error" in out:
+        raise RuntimeError(out["error"])
+    return out
+
+
 def _retrace_to(env, inputs):
     out = env.retrace_to(inputs.get("place"), inputs.get("xy"))
     if "error" in out:
@@ -295,6 +302,7 @@ VERBS = {
     # agent's own; nothing here reads the scene's semantics, which are not even
     # loaded (see R2RCEEnv._open_scene).
     "r2rce__places": _places,
+    "r2rce__create_place": _create_place,
     "r2rce__retrace_to": _retrace_to,
     "r2rce__retrace_path": _retrace_path,
     # Tool-side too: observed_map paints only cells the agent's own RGB-D actually
