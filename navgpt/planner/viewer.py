@@ -1,8 +1,8 @@
 """Results viewer — stdlib only, no build step.
 
 Reads what a run already wrote (``summary.json``, ``episode_N.jsonl``,
-``live/epNNNN/*``) and serves it as HTML. Read-only: it never touches the
-navigation state, so it needs no habitat, GPU, or API key.
+``live/epNNNN/*``) and serves it as HTML. It can also save a pending Go2 task's
+instruction for the task driver. It needs no habitat, GPU, or API key.
 
     navgpt view --port 8080
     navgpt view --run <run_name>
@@ -14,6 +14,7 @@ Three pages, one level each:
     /run/<name>/ep/<i>             the episode — trajectory, tool surface, turn-by-turn
                                    flow with the frames the agent saw (navgpt.planner.flowview)
     /run/<name>/frame/<i>/<file>   a frame, ``?w=N`` for a cached JPEG thumbnail
+    /run/<name>/task/<task_id>     Go2 conversation, visited places and front camera
 
 Links are root-relative WITHOUT a leading slash and every page carries a ``<base>``
 pointing at the app root, so the viewer works both bare and behind a path-prefixed
@@ -33,7 +34,7 @@ from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import flowview
+from . import flowview, go2view
 from .runner import is_scored
 from .turns import recorded_turns, TURN_UNIT
 
@@ -51,6 +52,11 @@ def list_runs(root: Path) -> list[dict]:
                     key=lambda p: p.stat().st_mtime, reverse=True):
         summary = d / "summary.json"
         if not summary.is_file():
+            if not d.is_symlink():
+                tasks = go2view.list_tasks(d)
+                if tasks:
+                    runs.append(dict(name=d.name, platform='go2', tasks=tasks,
+                                     mtime=max(t['mtime'] for t in tasks)))
             continue
         try:
             s = json.loads(summary.read_text())
@@ -71,6 +77,15 @@ def list_runs(root: Path) -> list[dict]:
 def load_run(root: Path, name: str) -> dict | None:
     path = root / name / "summary.json"
     if not path.is_file():
+        if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name):
+            directory = (root / name).resolve()
+            try:
+                directory.relative_to(root.resolve())
+            except ValueError:
+                return None
+            tasks = go2view.list_tasks(directory)
+            if tasks:
+                return dict(name=name, platform='go2', tasks=tasks)
         return None
     try:
         s = json.loads(path.read_text())
@@ -246,7 +261,7 @@ def page(title: str, body: str, crumbs: list[tuple[str, str | None]], depth: int
         "<header><span class=brand>NavGPT-3</span><nav class=crumbs>{crumbs}</nav>"
         "{live}</header>"
         "<main class='{cls}'>{body}</main>"
-        "<footer>read-only view of <code>outputs/</code> &middot; no environment "
+        "<footer>NavGPT-3 <code>outputs/</code> &middot; no environment "
         "service, GPU or API key needed</footer>"
         "<div id=lb><img alt=''></div>"
         "<script>{js}{fjs}</script>"
@@ -261,7 +276,14 @@ def page(title: str, body: str, crumbs: list[tuple[str, str | None]], depth: int
 
 
 def render_index(runs: list[dict]) -> bytes:
+    robots = [r for r in runs if r.get('platform') == 'go2']
+    robot_body = ''.join(go2view.task_table(r['name'], r['tasks']) for r in robots)
+    robots_live = any(not t['finished'] for r in robots for t in r['tasks'])
+    runs = [r for r in runs if r.get('platform') != 'go2']
     if not runs:
+        if robots:
+            return page('NavGPT-3 · Go2 tasks', robot_body, [('runs', None)],
+                        refresh=5, wide=True)
         return page("NavGPT-3 runs", "<p class=muted>No runs found under "
                     "<code>{}</code>.</p>".format(html.escape(str(OUTPUT_ROOT))), [("runs", None)])
     rows = []
@@ -302,10 +324,14 @@ def render_index(runs: list[dict]) -> bytes:
           "<th class=num>nDTW</th><th class=num>excluded</th><th class=num>list cost</th>"
           "<th>updated</th></tr></thead><tbody>{}</tbody></table>".format("".join(rows))
     )
-    return page("NavGPT-3 runs", body, [("runs", None)], refresh=30 if live_n else 0)
+    return page("NavGPT-3 runs", robot_body + body, [("runs", None)],
+                refresh=5 if robots_live else 30 if live_n or robots else 0)
 
 
 def render_run(root: Path, run: dict) -> bytes:
+    if run.get('platform') == 'go2':
+        return page(run['name'], go2view.task_table(run['name'], run['tasks']),
+                    [('runs', './'), (run['name'], None)], depth=1, refresh=5, wide=True)
     a = run.get("aggregate") or {}
     cfg = run.get("config") or {}
     done, expected = progress_of(run)
@@ -461,7 +487,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("content-type", ctype)
         self.send_header("content-length", str(len(blob)))
-        for k, v in (extra or {}).items():
+        for k, v in {'Cache-Control': 'no-store', **(extra or {})}.items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(blob)
@@ -470,6 +496,47 @@ class Handler(BaseHTTPRequestHandler):
         self._send(page("not found", "<p class=muted>{}</p>".format(html.escape(msg)),
                         [("runs", "./")]), status=404)
 
+    def do_POST(self):
+        self.close_connection = True
+        match = re.fullmatch(r'/run/([^/]+)/task/([^/]+)/(instruction|interrupt|verification|message)', self.path)
+        if not match:
+            self._404()
+            return
+        try:
+            directory = go2view.task_dir(self.root, *match.groups()[:2])
+        except (ValueError, OSError):
+            self._404('no such Go2 task')
+            return
+        try:
+            if self.headers.get_content_type() != 'application/json':
+                raise ValueError('需要 JSON 格式的任务指令')
+            size = int(self.headers.get('Content-Length', 0))
+            if not 0 < size <= 65536:
+                raise ValueError('任务指令请求长度无效')
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict):
+                raise ValueError('需要 JSON 格式的任务指令')
+            if match.group(3) == 'message':
+                from .conversation import submit_message
+                submit_message(directory, body.get('text'), body.get('instruction_round'), body.get('message_id'))
+            elif match.group(3) == 'interrupt':
+                go2view.request_interrupt(directory, body.get('instruction_round'))
+            elif match.group(3) == 'verification':
+                from navgpt.robot.evaluation import submit_verification
+                submit_verification(directory, body.get('instruction_round'), body.get('success'))
+            else:
+                go2view.submit_instruction(directory, body.get('instruction'), body.get('instruction_round', 0),
+                                           finish=body.get('finish', False))
+        except ValueError as exc:
+            response, status = {'error': str(exc)}, 400
+        except FileExistsError as exc:
+            response, status = {'error': str(exc)}, 409
+        except OSError:
+            response, status = {'error': '保存任务请求失败'}, 500
+        else:
+            response, status = {'accepted': True}, 202
+        self._send(json.dumps(response).encode(), ctype='application/json', status=status)
+
     def do_GET(self):
         raw = self.path
         path = raw.split("?")[0].rstrip("/") or "/"
@@ -477,6 +544,59 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/":
             self._send(render_index(list_runs(self.root)))
+            return
+
+        report_match = re.fullmatch(r'/run/([^/]+)/task/([^/]+)/report/(\d+)\.(html|json)', path)
+        if report_match:
+            run, task, round_number, extension = report_match.groups()
+            try:
+                directory = go2view.task_dir(self.root, run, task)
+                target = directory / f'report-{int(round_number)}.{extension}'
+                if target.is_symlink():
+                    raise ValueError('invalid report path')
+                blob = target.read_bytes()
+            except (ValueError, OSError):
+                self._404('report unavailable')
+            else:
+                self._send(blob, ctype='text/html; charset=utf-8' if extension == 'html' else 'application/json',
+                           extra={'Cache-Control': 'no-store'})
+            return
+
+        m = re.fullmatch(r'/run/([^/]+)/task/([^/]+)(?:/(data|camera|keyframe/([^/]+)))?', path)
+        if m:
+            run, task, action, frame = m.groups()
+            try:
+                directory = go2view.task_dir(self.root, run, task)
+            except (ValueError, OSError):
+                self._404('no such Go2 task')
+                return
+            if frame is not None:
+                target = go2view.image_path(directory, frame)
+                try:
+                    image = target.read_bytes() if target else None
+                except OSError:
+                    image = None
+                if image is None:
+                    self._404('no recorded keyframe')
+                    return
+                self._send(image, ctype=_ctype(target), extra={'cache-control': 'no-store'})
+            elif action == 'data':
+                self._send(json.dumps(go2view.load_data(directory)).encode(),
+                           ctype='application/json', extra={'cache-control': 'no-store'})
+            elif action == 'camera':
+                try:
+                    target = go2view.camera_path(directory)
+                    image = target.read_bytes() if target else None
+                except OSError:
+                    image = None
+                if image is None:
+                    self._404('no recorded camera frame')
+                    return
+                self._send(image, ctype=_ctype(target), extra={'cache-control': 'no-store'})
+            else:
+                self._send(page('Go2 · '+task, go2view.body(run, task),
+                                [('runs', './'), (run, 'run/'+run), (task, None)],
+                                depth=3, wide=True))
             return
 
         m = re.match(r"^/run/([^/]+)$", path)
@@ -488,7 +608,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/run/([^/]+)/ep/(\d+)$", path)
         if m:
             run = load_run(self.root, m.group(1))
-            if not run:
+            if not run or run.get('platform') == 'go2':
                 self._404("no such run")
                 return
             self._send(render_episode(self.root, run, int(m.group(2))))
