@@ -5,12 +5,16 @@ content, since many compatible servers accept only text in tool messages.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
 import os
 import math
+import time
 from datetime import timedelta
+from contextlib import AsyncExitStack
+from itertools import count
 from urllib.parse import urlsplit
 
 import httpx
@@ -28,7 +32,8 @@ def validate_config(cfg):
         raise PreflightError("planner.base_url must be an HTTP(S) URL without credentials")
     if cfg.max_budget_usd is not None:
         raise PreflightError("openai_compatible cannot enforce USD budgets; set max_budget_usd: null")
-    if min(cfg.max_tokens, cfg.image_max_edge, cfg.max_turns, cfg.request_timeout_s) <= 0:
+    if (min(cfg.max_tokens, cfg.image_max_edge, cfg.request_timeout_s) <= 0
+            or (cfg.max_turns is not None and cfg.max_turns <= 0)):
         raise PreflightError("Planner token, image, turn and timeout limits must be positive")
     if min(cfg.context_budget_tokens, cfg.context_recent_turns) <= 0 or cfg.context_memory_chars < 1024:
         raise PreflightError("Context budget/recent turns must be positive; memory must be >= 1024 chars")
@@ -36,6 +41,9 @@ def validate_config(cfg):
         raise PreflightError("planner.temperature must be nonnegative")
     if not math.isfinite(cfg.temperature) or not math.isfinite(cfg.request_timeout_s):
         raise PreflightError("Planner temperature and timeout must be finite")
+    if (cfg.request_max_retries < 0 or cfg.request_retry_delay_s < 0
+            or not math.isfinite(cfg.request_retry_delay_s)):
+        raise PreflightError("Planner retry count and delay must be nonnegative and finite")
     if cfg.api_key_env and not os.environ.get(cfg.api_key_env):
         raise PreflightError("Missing API key environment variable: " + cfg.api_key_env)
     reserved = {"messages", "model", "tools", "tool_choice", "stream", "parallel_tool_calls",
@@ -51,7 +59,10 @@ def client_options(cfg):
     if cfg.api_key_env:
         headers["Authorization"] = "Bearer " + os.environ[cfg.api_key_env]
     return dict(base_url=cfg.base_url.rstrip("/") + "/", headers=headers,
-                timeout=cfg.request_timeout_s, trust_env=not local)
+                timeout=cfg.request_timeout_s, trust_env=not local,
+                # Retire idle sockets before vLLM's default five-second close;
+                # motion between requests can land exactly on that boundary.
+                limits=httpx.Limits(keepalive_expiry=2.0))
 
 
 def probe_model(cfg):
@@ -97,6 +108,38 @@ def trim_old_images(messages):
             message["content"] = [b if b.get("type") != "image_url" else
                                   {"type": "text", "text": "[Earlier image omitted; see recorded frames.]"}
                                   for b in message["content"]]
+
+
+def visual_batch(visual, call_id):
+    """Attach image labels in order without duplicating structured tool feedback."""
+    blocks = []
+    for block in visual:
+        if block['type'] == 'text':
+            try:
+                structured = json.loads(block['text'])
+            except ValueError:
+                structured = None
+            if isinstance(structured, (dict, list)) or len(block['text']) > 1024:
+                continue
+        blocks.append(dict(block))
+    label = 'Images for tool call ' + call_id
+    if blocks and blocks[0]['type'] == 'text':
+        blocks[0]['text'] = label + '\n' + blocks[0]['text']
+    else:
+        blocks.insert(0, {'type': 'text', 'text': label})
+    return blocks
+
+
+async def read_model_response(client, request, request_span):
+    """Read and close the response within the caller's total request deadline."""
+    response = await client.send(request, stream=True)
+    if request_span.enabled:
+        request_span.attributes["first_response_headers_s"] = time.perf_counter() - request_span.start
+    try:
+        await response.aread()
+        return response
+    finally:
+        await response.aclose()
 
 
 class OpenAICompatiblePlannerRuntime:
@@ -145,21 +188,27 @@ class OpenAICompatiblePlannerRuntime:
                     for t in inventory]
                 sink.emit("mcp_status", {"status": "connected", "tools": sorted(want)})
                 sink.emit("system_init", {"model": ctx.model, "tools": sorted(want)})
-                async with httpx.AsyncClient(**client_options(cfg)) as client:
+                async with AsyncExitStack() as clients:
+                    client = await clients.enter_async_context(httpx.AsyncClient(**client_options(cfg)))
                     with (ctx.workdir / "raw.jsonl").open("w") as raw:
-                        # One request per response. Never retry navigation actions.
-                        for _ in range(ctx.max_turns):
+                        # Retry inference transport failures, never navigation actions.
+                        for _ in (count() if ctx.max_turns is None else range(ctx.max_turns)):
+                            if ctx.user_messages:
+                                while (message := ctx.user_messages.poll()) is not None:
+                                    messages.append({'role': 'user', 'content': message['text']})
+                                    ctx.user_messages.acknowledge(message)
                             event = context.compact(messages, tools)
                             if event is not None:
                                 sink.emit("context_compaction", event)
-                            # Only rejected model requests may be retried, never MCP actions.
-                            for attempt in range(3):
+                            # No robot action runs until a complete response is received.
+                            for attempt in range(cfg.request_max_retries + 1):
                                 payload = {"model": ctx.model, "messages": messages, "tools": tools,
-                                           "tool_choice": "auto", "parallel_tool_calls": False,
+                                           "tool_choice": "none" if (sink.last_step_result or {}).get("episode_over") else "auto", "parallel_tool_calls": False,
                                            "stream": False, "max_tokens": cfg.max_tokens,
                                            "temperature": cfg.temperature, **cfg.extra_body}
                                 if ctx.effort:
                                     payload["reasoning_effort"] = ctx.effort
+                                request_id = sink.record_planner_input(payload, attempt=attempt + 1, save_images=cfg.live)
                                 request_span = Span("planner.request", "chat_completions",
                                                     streaming=False, first_token_s=None)
                                 # EventSink's response window envelopes this HTTP
@@ -168,19 +217,47 @@ class OpenAICompatiblePlannerRuntime:
                                 wait = getattr(sink, "_timing_wait", None)
                                 if request_span.enabled and wait is not None and wait.enabled:
                                     request_span.parent_id = wait.span_id
-                                with request_span:
-                                    import time
-                                    request = client.build_request("POST", "chat/completions", json=payload, headers=headers())
-                                    response = await client.send(request, stream=True)
-                                    if request_span.enabled:
-                                        request_span.attributes["first_response_headers_s"] = time.perf_counter() - request_span.start
-                                    try:
-                                        await response.aread()
-                                    finally:
-                                        await response.aclose()
-                                    request_span.attributes["status_code"] = response.status_code
+                                requested_at = time.perf_counter()
+                                request_error = None
+                                try:
+                                    with request_span:
+                                        request = client.build_request("POST", "chat/completions", json=payload, headers=headers())
+                                        response = await asyncio.wait_for(
+                                            read_model_response(client, request, request_span),
+                                            timeout=cfg.request_timeout_s)
+                                        request_span.attributes["status_code"] = response.status_code
+                                        if response.is_error:
+                                            request_error = response.text[:1500]
+                                except (httpx.NetworkError, httpx.RemoteProtocolError,
+                                        httpx.TimeoutException, asyncio.TimeoutError) as exc:
+                                    if isinstance(exc, asyncio.TimeoutError) and not str(exc):
+                                        exc = asyncio.TimeoutError(
+                                            f"Model request exceeded {cfg.request_timeout_s:g}s total timeout")
+                                    request_error = type(exc).__name__ + ': ' + str(exc)
+                                    if attempt >= cfg.request_max_retries:
+                                        raise exc
+                                    delay = min(cfg.request_retry_delay_s * 2 ** min(attempt, 10), 30.0)
+                                    sink.emit("planner_retry", {"request_id": request_id,
+                                                              "attempt": attempt + 1,
+                                                              "delay_s": delay,
+                                                              "reconnect": True,
+                                                              "reason": request_error})
+                                    # Drop pooled connections, including a stale SSH-forwarded socket.
+                                    await client.aclose()
+                                    await asyncio.sleep(delay)
+                                    client = await clients.enter_async_context(
+                                        httpx.AsyncClient(**client_options(cfg)))
+                                    continue
+                                except BaseException as exc:
+                                    request_error = type(exc).__name__ + ': ' + str(exc)
+                                    raise
+                                finally:
+                                    sink.emit("planner_request", {"duration_s": time.perf_counter() - requested_at,
+                                                                 "request_id": request_id,
+                                                                 "error": request_error,
+                                                                 "status_code": request_span.attributes.get('status_code')})
                                 if response.is_error:
-                                    if context_length_error(response) and attempt < 2:
+                                    if context_length_error(response) and attempt < cfg.request_max_retries:
                                         event = context.compact(messages, tools, force=True, retry=attempt + 1)
                                         if event is not None:
                                             sink.emit("context_compaction", event)
@@ -198,19 +275,36 @@ class OpenAICompatiblePlannerRuntime:
                             usage["input_tokens"] += max(0, u.get("prompt_tokens", 0) - cached)
                             usage["output_tokens"] += u.get("completion_tokens", 0)
                             usage["cache_read_input_tokens"] += cached
+                            if u:
+                                sink.emit("planner_usage", {"usage": dict(usage)})
                             choice = data["choices"][0]
                             msg = choice["message"]
+                            sink.emit('planner_response', dict(request_id=request_id, message=msg,
+                                                               finish_reason=choice.get('finish_reason')))
                             if msg.get("reasoning_content"):
                                 text = msg["reasoning_content"]
                                 sink.emit("thinking", {"text": text, "chars": len(text)})
                             if msg.get("content"):
                                 sink.emit("assistant_text", {"text": msg["content"]})
                             calls = msg.get("tool_calls") or []
+                            if cfg.platform == "go2" and (sink.last_step_result or {}).get("episode_over"):
+                                return SessionOutcome(turns=sink.planner_turns.count, usage=usage, subtype="success",
+                                                      extra={"turn_unit": TURN_UNIT})
                             if not calls:
+                                if ctx.user_messages and not (sink.last_step_result or {}).get('ended'):
+                                    messages.append({'role': 'assistant', 'content': msg.get('content') or ''})
+                                    message = await ctx.user_messages.receive(waiting=True)
+                                    messages.append({'role': 'user', 'content': message['text']})
+                                    ctx.user_messages.acknowledge(message)
+                                    continue
                                 stopped = bool((sink.last_step_result or {}).get("episode_over"))
                                 return SessionOutcome(turns=sink.planner_turns.count, usage=usage,
                                     subtype="success" if stopped else "error_no_tool_call",
                                     error=None if stopped else "Model ended without a navigation tool or STOP; finish_reason=" + str(choice.get("finish_reason")))
+                            if ctx.user_messages and ctx.user_messages.poll():
+                                messages.append({'role': 'assistant', 'content': msg.get('content') or
+                                                 '[Proposed action withheld because a new user message arrived.]'})
+                                continue
                             if len(calls) != 1:
                                 raise RuntimeError("Expected one navigation action per response; refusing parallel actions")
                             call = calls[0]
@@ -219,7 +313,8 @@ class OpenAICompatiblePlannerRuntime:
                             if name not in want or not isinstance(arguments, dict):
                                 raise RuntimeError("Invalid navigation function or arguments: " + name)
                             messages.append({"role": "assistant", "content": msg.get("content"), "tool_calls": calls})
-                            sink.emit("tool_use", {"id": call["id"], "name": "mcp__env__" + name, "input": arguments})
+                            sink.emit("tool_use", {"id": call["id"], "name": "mcp__env__" + name,
+                                                   "input": arguments, "request_id": request_id})
                             result = await session.call_tool(name, arguments,
                                 read_timeout_seconds=timedelta(seconds=ctx.timeout))
                             texts, visual = tool_content(result, cfg.image_max_edge)
@@ -228,9 +323,11 @@ class OpenAICompatiblePlannerRuntime:
                                              "content": "\n".join(texts) or "Observation images follow."})
                             if any(b["type"] == "image_url" for b in visual):
                                 trim_old_images(messages)
-                                messages.append({"role": "user", "content": visual})
-                            if (sink.last_step_result or {}).get("episode_over"):
+                                messages.append({"role": "user", "content": visual_batch(visual, call['id'])})
+                            if cfg.platform != "go2" and (sink.last_step_result or {}).get("episode_over"):
                                 return SessionOutcome(turns=sink.planner_turns.count, usage=usage,
                                                       subtype="success", extra={"turn_unit": TURN_UNIT})
+        if (sink.last_step_result or {}).get("episode_over"):
+            return SessionOutcome(turns=sink.planner_turns.count, usage=usage, subtype="success")
         return SessionOutcome(turns=sink.planner_turns.count, usage=usage,
                               subtype="error_max_turns", extra={"turn_unit": TURN_UNIT})

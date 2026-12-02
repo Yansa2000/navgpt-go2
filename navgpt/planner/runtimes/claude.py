@@ -225,6 +225,7 @@ class ClaudePlannerRuntime:
         raw_mode = (os.environ.get("NAVGPT_RAW_LOG") or "text").lower()
         raw_path = ctx.workdir / "raw.jsonl"
         result_msg: Any = None
+        usage_messages = {}
 
         with raw_path.open("w") as raw:
 
@@ -260,34 +261,69 @@ class ClaudePlannerRuntime:
                         "navgpt.planner.tools.mcp_tools` to see its traceback".format(mcp_status)
                     )
 
+                from ..conversation import forward_queries
                 await client.query(ctx.first_prompt)
-                async for message in client.receive_response():
-                    record_raw(message)
-                    if isinstance(message, AssistantMessage):
-                        for block in message.content:
-                            if isinstance(block, TextBlock):
-                                sink.emit("assistant_text", {"text": block.text})
-                            elif isinstance(block, ThinkingBlock):
-                                sink.emit("thinking", {"chars": len(block.thinking),
-                                                       "text": block.thinking})
-                            elif isinstance(block, ToolUseBlock):
-                                sink.emit("tool_use", {"id": block.id, "name": block.name,
-                                                       "input": block.input})
-                    elif isinstance(message, UserMessage):
-                        content = message.content
-                        blocks = content if isinstance(content, list) else []
-                        for block in blocks:
-                            if isinstance(block, ToolResultBlock):
-                                sink.emit("tool_result", {
-                                    "tool_use_id": block.tool_use_id,
-                                    "texts": _tool_result_texts(block)})
-                    elif isinstance(message, SystemMessage):
-                        if getattr(message, "subtype", None) == "init":
-                            data = getattr(message, "data", {}) or {}
-                            sink.emit("system_init", {"model": data.get("model"),
-                                                      "tools": data.get("tools")})
-                    elif isinstance(message, ResultMessage):
-                        result_msg = message
+                queued = []
+                while True:
+                    sink.emit("planner_response_start", {})
+                    delivery = asyncio.create_task(forward_queries(client, ctx.user_messages, queued)) if ctx.user_messages else None
+                    try:
+                        async for message in client.receive_response():
+                            record_raw(message)
+                            if isinstance(message, AssistantMessage):
+                                usage = getattr(message, 'usage', None)
+                                if usage:
+                                    identity = getattr(message, 'message_id', None) or getattr(message, 'uuid', None) or len(usage_messages)
+                                    usage_messages[identity] = usage
+                                    totals = {}
+                                    for sample in usage_messages.values():
+                                        for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'):
+                                            if key in sample:
+                                                totals[key] = totals.get(key, 0) + sample[key]
+                                    sink.emit('planner_usage', {'usage': totals})
+                                for block in message.content:
+                                    if isinstance(block, TextBlock):
+                                        sink.emit("assistant_text", {"text": block.text})
+                                    elif isinstance(block, ThinkingBlock):
+                                        sink.emit("thinking", {"chars": len(block.thinking),
+                                                               "text": block.thinking})
+                                    elif isinstance(block, ToolUseBlock):
+                                        sink.emit("tool_use", {"id": block.id, "name": block.name,
+                                                               "input": block.input})
+                            elif isinstance(message, UserMessage):
+                                content = message.content
+                                blocks = content if isinstance(content, list) else []
+                                for block in blocks:
+                                    if isinstance(block, ToolResultBlock):
+                                        sink.emit("tool_result", {
+                                            "tool_use_id": block.tool_use_id,
+                                            "texts": _tool_result_texts(block),
+                                            "is_error": bool(getattr(block, "is_error", False))})
+                            elif isinstance(message, SystemMessage):
+                                if getattr(message, "subtype", None) == "init":
+                                    data = getattr(message, "data", {}) or {}
+                                    sink.emit("system_init", {"model": data.get("model"),
+                                                              "tools": data.get("tools")})
+                            elif isinstance(message, ResultMessage):
+                                result_msg = message
+
+                    finally:
+                        if delivery:
+                            delivery.cancel()
+                            await asyncio.gather(delivery, return_exceptions=True)
+                    if delivery and not delivery.cancelled() and delivery.exception():
+                        raise delivery.exception()
+
+                    if (not ctx.user_messages or (sink.last_step_result or {}).get('ended')
+                            or getattr(result_msg, 'subtype', None) != 'success'
+                            or throttle_tag(str(getattr(result_msg, 'result', '') or ''))):
+                        break
+                    if queued:
+                        queued.pop()
+                        continue
+                    message = await ctx.user_messages.receive(waiting=True)
+                    await client.query(message['text'])
+                    ctx.user_messages.acknowledge(message)
 
         # The Agent SDK sets is_error=True even on a clean subtype="success"
         # result — the flag tracks the session, not the navigation outcome, so an

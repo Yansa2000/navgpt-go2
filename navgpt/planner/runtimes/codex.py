@@ -19,7 +19,7 @@ def validate_config(cfg: RunConfig) -> None:
     if cfg.max_budget_usd is not None:
         raise PreflightError("Codex SDK does not report charged USD or enforce a USD cap. "
                              "Set planner.max_budget_usd to null; turn and time limits still apply.")
-    if cfg.max_turns < 1:
+    if cfg.max_turns is not None and cfg.max_turns < 1:
         raise PreflightError("max_turns must be positive")
 
 
@@ -144,53 +144,74 @@ class CodexPlannerRuntime:
                 raise RuntimeError("Codex MCP inventory mismatch: {} expected {}".format(sorted(actual), sorted(want)))
             sink.emit("mcp_status", {"status": "connected", "tools": sorted(actual)})
             sink.emit("system_init", {"model": ctx.model, "tools": sorted(actual), "thread_id": thread.id})
-            turn = await thread.turn(ctx.first_prompt, effort=ReasoningEffort(ctx.effort) if ctx.effort else None)
-            try:
-                with (ctx.workdir / "raw.jsonl").open("w") as raw:
-                    async for event in turn.stream():
-                        if event.method.endswith("/delta") or event.method.endswith("Delta"):
-                            sink.mark_first_stream_delta(event.method)
-                        payload = event.payload.model_dump(mode="json", by_alias=True) if hasattr(event.payload, "model_dump") else event.payload.params
-                        raw.write(json.dumps({"type": event.method, "msg": _scrub(payload)}) + '\n')
-                        raw.flush()
-                        if event.method in ("item/started", "item/completed"):
-                            item = payload.get("item", {})
-                            kind = item.get("type")
-                            if kind == "mcpToolCall":
-                                if event.method == "item/started":
-                                    sink.emit("tool_use", {"id": item["id"], "name": "mcp__env__" + item["tool"], "input": item["arguments"]})
-                                else:
-                                    texts = [p["text"] for p in (item.get("result") or {}).get("content", []) if p.get("type") == "text"]
-                                    sink.emit("tool_result", {"tool_use_id": item["id"], "texts": _scrub(texts)})
-                                    if item.get("error"):
-                                        error = str(item["error"])
-                            elif event.method == "item/completed" and kind == "agentMessage":
-                                text = item.get("text", "")
-                                sink.emit("assistant_text", {"text": text})
-                                if throttle_tag(text):
-                                    error = throttle_tag(text)
-                            elif event.method == "item/completed" and kind == "reasoning":
-                                text = '\n'.join(item.get("summary") or [])
-                                sink.emit("thinking", {"text": text, "chars": len(text)})
-                            elif kind in ("commandExecution", "fileChange", "webSearch", "dynamicToolCall"):
+            from ..conversation import steer_messages
+            prompt = ctx.first_prompt
+            while True:
+                turn = await thread.turn(prompt, effort=ReasoningEffort(ctx.effort) if ctx.effort else None)
+                delivery = asyncio.create_task(steer_messages(turn, ctx.user_messages)) if ctx.user_messages else None
+                try:
+                    with (ctx.workdir / "raw.jsonl").open("a") as raw:
+                        async for event in turn.stream():
+                            if event.method.endswith("/delta") or event.method.endswith("Delta"):
+                                sink.mark_first_stream_delta(event.method)
+                            payload = event.payload.model_dump(mode="json", by_alias=True) if hasattr(event.payload, "model_dump") else event.payload.params
+                            raw.write(json.dumps({"type": event.method, "msg": _scrub(payload)}) + '\n')
+                            raw.flush()
+                            if event.method in ("item/started", "item/completed"):
+                                item = payload.get("item", {})
+                                kind = item.get("type")
+                                if kind == "mcpToolCall":
+                                    if event.method == "item/started":
+                                        sink.emit("tool_use", {"id": item["id"], "name": "mcp__env__" + item["tool"], "input": item["arguments"]})
+                                    else:
+                                        texts = [p["text"] for p in (item.get("result") or {}).get("content", []) if p.get("type") == "text"]
+                                        sink.emit("tool_result", {"tool_use_id": item["id"], "texts": _scrub(texts),
+                                                                  "is_error": bool(item.get("error") or (item.get("result") or {}).get("isError"))})
+                                        if item.get("error"):
+                                            error = str(item["error"])
+                                elif event.method == "item/completed" and kind == "agentMessage":
+                                    text = item.get("text", "")
+                                    sink.emit("assistant_text", {"text": text})
+                                    if throttle_tag(text):
+                                        error = throttle_tag(text)
+                                elif event.method == "item/completed" and kind == "reasoning":
+                                    text = '\n'.join(item.get("summary") or [])
+                                    sink.emit("thinking", {"text": text, "chars": len(text)})
+                                elif kind in ("commandExecution", "fileChange", "webSearch", "dynamicToolCall"):
+                                    await turn.interrupt()
+                                    raise RuntimeError("Unexpected non-navigation tool: " + str(kind))
+                            elif event.method == "thread/tokenUsage/updated":
+                                usage = payload["tokenUsage"]["total"]
+                                sink.emit("planner_usage", {"usage": {
+                                    "input_tokens": max(0, usage.get("inputTokens", 0) - usage.get("cachedInputTokens", 0)),
+                                    "output_tokens": usage.get("outputTokens", 0),
+                                    "cache_read_input_tokens": usage.get("cachedInputTokens", 0)}})
+                            elif event.method == "turn/completed":
+                                terminal = payload["turn"]
+                            # Enforce the same feedback/response unit we report. Wait
+                            # for this response's tools to finish before interrupting;
+                            # accounting notifications cannot consume the turn budget.
+                            if (ctx.max_turns is not None and event.method == "item/completed" and
+                                    payload.get("item", {}).get("type") == "mcpToolCall" and
+                                    sink.planner_turns.count >= ctx.max_turns and
+                                    not sink.planner_turns.pending and not limited):
+                                limited = True
                                 await turn.interrupt()
-                                raise RuntimeError("Unexpected non-navigation tool: " + str(kind))
-                        elif event.method == "thread/tokenUsage/updated":
-                            usage = payload["tokenUsage"]["total"]
-                        elif event.method == "turn/completed":
-                            terminal = payload["turn"]
-                        # Enforce the same feedback/response unit we report. Wait
-                        # for this response's tools to finish before interrupting;
-                        # accounting notifications cannot consume the turn budget.
-                        if (event.method == "item/completed" and
-                                payload.get("item", {}).get("type") == "mcpToolCall" and
-                                sink.planner_turns.count >= ctx.max_turns and
-                                not sink.planner_turns.pending and not limited):
-                            limited = True
-                            await turn.interrupt()
-            except asyncio.CancelledError:
-                await asyncio.shield(turn.interrupt())
-                raise
+                except asyncio.CancelledError:
+                    await asyncio.shield(turn.interrupt())
+                    raise
+                finally:
+                    if delivery:
+                        delivery.cancel()
+                        await asyncio.gather(delivery, return_exceptions=True)
+                if (not ctx.user_messages or limited or error or not terminal
+                        or terminal.get('status') != 'completed'
+                        or (sink.last_step_result or {}).get('ended')):
+                    break
+                message = await ctx.user_messages.receive(waiting=True)
+                prompt = message['text']
+                ctx.user_messages.acknowledge(message)
+                terminal = None
         truncated = limited and terminal is not None and terminal.get("status") == "interrupted"
         subtype = "error_max_turns" if truncated else "success"
         if not terminal:
