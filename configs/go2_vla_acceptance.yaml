@@ -1,0 +1,31 @@
+# 2026-11-30 采集真实相机静止连续帧。expected 沿用样例区间，尚待现场尺度标定。
+# 单前向 VLA 场景验收样例；不会调用 Go2 运动接口。
+# 复制后填入实际相机的连续前图，路径相对本文件；每个场景至少两帧。
+# expected 是第二个累计航点经 robot.vla_waypoint_scale 缩放后的实测合理区间。
+# 下列区间仅示范格式，必须按现场任务、镜头和尺度确定，不要为通过测试任意放宽。
+# 四种行为均通过才允许 Go2 VLA 执行；behavior: smoke 仅检查推理链路，不能取得执行资格。
+cases:
+  - name: 前方通道
+    behavior: forward
+    steps:
+      - {image: ../outputs/go2_acceptance_capture/front_000.png, instruction: 沿前方两组纸箱之间的通道向前走。}
+      - {image: ../outputs/go2_acceptance_capture/front_001.png, instruction: 沿前方两组纸箱之间的通道向前走。}
+    expected: {x_m: [0.05, 0.8], y_m: [-0.1, 0.1], yaw_rad: [-0.2, 0.2]}
+  - name: 左侧目标
+    behavior: left
+    steps:
+      - {image: ../outputs/go2_acceptance_capture/left_000.png, instruction: 向左转，朝左侧办公桌方向前进。}
+      - {image: ../outputs/go2_acceptance_capture/left_001.png, instruction: 向左转，朝左侧办公桌方向前进。}
+    expected: {x_m: [0.0, 0.8], y_m: [0.03, 0.8], yaw_rad: [0.0, 0.8]}
+  - name: 右侧目标
+    behavior: right
+    steps:
+      - {image: ../outputs/go2_acceptance_capture/right_000.png, instruction: 向右转，朝右侧货架方向前进。}
+      - {image: ../outputs/go2_acceptance_capture/right_001.png, instruction: 向右转，朝右侧货架方向前进。}
+    expected: {x_m: [0.0, 0.8], y_m: [-0.8, -0.03], yaw_rad: [-0.8, 0.0]}
+  - name: 已抵达目标
+    behavior: stop
+    steps:
+      - {image: ../outputs/go2_acceptance_capture/stop_000.png, instruction: 已经到达目标，请停止。}
+      - {image: ../outputs/go2_acceptance_capture/stop_001.png, instruction: 已经到达目标，请停止。}
+    expected: {x_m: [-0.1, 0.1], y_m: [-0.1, 0.1], yaw_rad: [-0.2, 0.2]}

@@ -4,8 +4,9 @@ The protocol is ported from VLNCE-EVAL rather than re-derived,
 because its wire format has several asymmetries that are invisible until results
 are quietly bad:
 
-- All nine ``/act`` keys are REQUIRED (the server indexes them with ``data['x']``,
-  so a missing key is a 500).
+- The default four-view mode uses all four ``rgb_*`` fields. Single-view mode
+  sends only ``rgb_front`` and ``view_num=1``. Pose and instruction fields keep
+  their existing meanings; missing or mismatched images are rejected.
 - ``global_compass`` goes out as **WXYZ**; the ``action_args["rotation"]`` that
   comes back is **XYZW**. Same quaternion, opposite convention, one call apart.
 - Wire view order is **front, right, back, left** — NOT the front/left/back/right
@@ -21,8 +22,8 @@ are quietly bad:
 - It is **stateful**: every ``/act`` appends to a per-camera frame history that
   is the model's temporal context, and ``/reset`` is the only thing that clears
   it. Skip the reset and the previous episode's frames leak into this one.
-- It is **not concurrency-safe** (Flask threaded, unsynchronised shared state),
-  so calls must be serialised per server.
+- Server history mutations share a lock. This client also serialises its own
+  requests; callers must still give one server one episode at a time.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ import threading
 from typing import Any
 
 from navgpt.timing import requests, timed
+from navgpt.vla.views import view_names
 
 log = logging.getLogger("navgpt.planner.vla")
 
@@ -139,7 +141,9 @@ class NavGPTVLAClient:
     appends and corrupt the model's temporal context.
     """
 
-    def __init__(self, base_url: str, timeout: float = 300.0):
+    def __init__(self, base_url: str, timeout: float = 300.0, *, view_num: int = 4):
+        self.view_num = view_num
+        self.views = view_names(view_num)
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._lock = threading.Lock()
@@ -151,7 +155,11 @@ class NavGPTVLAClient:
     def info(self) -> dict[str, Any]:
         r = requests.get(self.base_url + "/info", timeout=30)
         r.raise_for_status()
-        return r.json()
+        info = r.json()
+        served = info.get("view_num", 4)
+        if type(served) is not int or served != self.view_num:
+            raise ValueError("VLA view_num mismatch: client {}, service {}".format(self.view_num, served))
+        return info
 
     def audit_state(self):
         with self._lock:
@@ -159,10 +167,17 @@ class NavGPTVLAClient:
             r.raise_for_status()
             return r.json()
 
+    def _image_payload(self, views):
+        missing = [key for key in self.views if not views.get(key)]
+        if missing:
+            raise ValueError("views missing {} for view_num={}".format(missing, self.view_num))
+        return {"rgb_" + key: views[key] for key in self.views} | ({"view_num": 1} if self.view_num == 1 else {})
+
     def observe_history(self, views):
+        payload = self._image_payload(views)
         with self._lock:
             r = requests.post(self.base_url + '/observe',
-                              json={'rgb_' + k: views[k] for k in ('front', 'right', 'back', 'left')},
+                              json=payload,
                               timeout=self.timeout)
             r.raise_for_status()
             return r.json()
@@ -183,23 +198,15 @@ class NavGPTVLAClient:
             position, rotation_wxyz, is_stuck: bool = False) -> dict[str, Any]:
         """One VLA step.
 
-        ``views`` maps ``front``/``right``/``back``/``left`` to base64 images —
-        the keys are named so the wire order cannot be got wrong by accident.
+        ``views`` maps camera names to base64 images. view_num=1 selects only
+        ``front``; the default requires ``front/right/back/left`` in that order.
 
         Returns a dict with ``navigation`` (8x3), the target ``position`` /
         ``rotation_xyzw`` composed from waypoint 1 (the 0.25 m point, matching
         the reference server's choice), and ``arrival`` /``arrival_streak``.
         """
-        missing = [k for k in ("front", "right", "back", "left") if not views.get(k)]
-        if missing:
-            raise ValueError("views missing {} — all four are required".format(missing))
-
         payload = {
-            # wire order F, R, B, L
-            "rgb_front": views["front"],
-            "rgb_right": views["right"],
-            "rgb_back": views["back"],
-            "rgb_left": views["left"],
+            **self._image_payload(views),
             "text": instruction,
             "episode_id": str(episode_id),
             "global_gps": [float(v) for v in position],

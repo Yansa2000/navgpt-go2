@@ -271,6 +271,7 @@ class NavGPTVLA:
 
     def _model_forward(self, data) -> list:
         """Return the eight raw (normalised) waypoints as [[x, y, theta], ...]."""
+        started = time.perf_counter()
         with Span("vla.model", "predict_actions") as timing:
             inputs = {key: data[key].to(self.model.device) for key in MODEL_INPUTS}
             gpu = active() and str(self.model.device).startswith("cuda")
@@ -283,7 +284,10 @@ class NavGPTVLA:
                 end.record()
                 end.synchronize()
                 timing.attributes["cuda_elapsed_ms"] = start.elapsed_time(end)
-            return pred.to(torch.float32).cpu().numpy().reshape(-1, 3).tolist()
+            navigation = pred.to(torch.float32).cpu().numpy().reshape(-1, 3).tolist()
+            # The CPU copy synchronizes GPU completion even when tracing is disabled.
+            self.last_model_duration_s = time.perf_counter() - started
+            return navigation
 
     def predict_inference(self, instruction: str) -> list:
         total = len(self.rgb_lists[0])

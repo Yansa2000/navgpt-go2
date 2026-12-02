@@ -40,7 +40,7 @@ def run_episode(cfg: RunConfig, index: int, run_dir: Path) -> dict:
     ep = call_function(url, "{}__reset".format(cfg.verb_prefix), {"trigger": "planner"})
     instruction = str(ep.get("instruction") or "")
 
-    vla = NavGPTVLAClient(cfg.vla_url)
+    vla = NavGPTVLAClient(cfg.vla_url, view_num=cfg.vla_view_num)
     _reset(cfg)
 
     sink = EventSink(run_dir / "episode_{}.jsonl".format(index))
@@ -159,6 +159,10 @@ def run(cfg: RunConfig) -> dict:
     except (requests.RequestException, ValueError) as exc:
         raise PreflightError("Environment ({}) or VLA ({}) unreachable: {}".format(
             cfg.env_url, cfg.vla_url, exc)) from exc
+    served_views = info.get("view_num", 4)
+    if type(served_views) is not int or served_views != cfg.vla_view_num:
+        raise PreflightError("VLA view_num mismatch: configured {}, service {}".format(
+            cfg.vla_view_num, served_views))
     if health.get("split") != cfg.split:
         raise PreflightError(
             "NavGPT Environment service serves split {!r} but this run is configured for {!r}".format(
