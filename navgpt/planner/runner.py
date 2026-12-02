@@ -35,7 +35,12 @@ MCP_TOOLS_PATH = Path(__file__).resolve().parent / "tools" / "mcp_tools.py"
 
 def mcp_launch(env: dict[str, str]) -> dict[str, Any]:
     """stdio launch spec for the MCP tool server, shared by both provider runtimes."""
-    return {"command": sys.executable, "args": [str(MCP_TOOLS_PATH)], "env": env}
+    path = MCP_TOOLS_PATH
+    if env.get("NAVGPT_CONDITION") in ("go2", "go2_vla"):
+        path = path.with_name("go2_mcp.py")
+        root = str(Path(__file__).resolve().parents[2])
+        env = {**env, "PYTHONPATH": os.pathsep.join(filter(None, (root, os.environ.get("PYTHONPATH"))))}
+    return {"command": sys.executable, "args": [str(path)], "env": env}
 
 
 # ── Environment HTTP helpers (planner-only; never visible to the model) ──
@@ -164,13 +169,22 @@ class EventSink:
                 data = json.loads(text)
             except (ValueError, TypeError):
                 continue
-            if isinstance(data, dict) and "steps_taken_total" in data:
-                found = data
+            if isinstance(data, dict) and ("steps_taken_total" in data or "ended" in data):
+                found = dict(data)
+                if "ended" in data:
+                    found["episode_over"] = data["ended"] is True and data.get("stop_confirmed") is True
         return found
 
     @property
     def elapsed(self) -> float:
         return time.perf_counter() - self._t0
+
+    def record_planner_input(self, payload, attempt=1, save_images=True):
+        from .request_trace import save_input
+        request_id = save_input(Path(self._fh.name).parent, payload, save_images=save_images)
+        self.emit('planner_input', dict(request_id=request_id, attempt=attempt, input_available=True,
+                                       images_saved=save_images))
+        return request_id
 
     def mark_first_stream_delta(self, source: str) -> None:
         wait = self._timing_wait
@@ -193,7 +207,7 @@ class EpisodeContext:
     briefing: str
     first_prompt: str
     model: str
-    max_turns: int
+    max_turns: int | None
     max_budget_usd: float | None
     thinking: dict
     effort: str | None
@@ -201,6 +215,7 @@ class EpisodeContext:
     mcp_env: dict[str, str]
     workdir: Path
     timeout: int
+    user_messages: Any = None
 
 
 @dataclass
@@ -393,6 +408,9 @@ EXPECTED_TOOLS = {
 
 
 def expected_tools(condition, bundle='full'):
+    if condition in ("go2", "go2_vla"):
+        from navgpt.robot import tool_names
+        return list(tool_names(condition == "go2_vla"))
     if condition == 'planner_vla_memory':
         from .tools.ablation import CAPABILITIES
         return list(CAPABILITIES[bundle])
@@ -432,6 +450,9 @@ def preflight(cfg: RunConfig) -> dict[str, Any]:
     episode then scores SR=0 and the run looks like a navigation failure
     rather than a config failure, which is why every check below is mandatory.
     """
+    if cfg.platform == "go2":
+        from navgpt.robot.task import preflight as robot_preflight
+        return robot_preflight(cfg)
     if cfg.planner_runtime not in ("claude", "codex", "openai_compatible"):
         raise PreflightError("unknown Planner runtime: " + cfg.planner_runtime)
     report: dict[str, Any] = {}
@@ -564,6 +585,10 @@ def preflight(cfg: RunConfig) -> dict[str, Any]:
                 "unreachable ({}). Start it with `python -m navgpt.vla --config ...`".format(
                     cfg.condition, cfg.vla_url, exc)
             ) from exc
+        served_views = info.get("view_num", 4)
+        if type(served_views) is not int or served_views != cfg.vla_view_num:
+            raise PreflightError("VLA view_num mismatch: configured {}, service {}".format(
+                cfg.vla_view_num, served_views))
         report["vla"] = info
 
     # The pano rig backs observe_panorama / navigate_by_instruction; a server without it
@@ -635,7 +660,8 @@ def _probe_mcp_tools(cfg: RunConfig, timeout: float = 60.0) -> list[str]:
         for line in proc.stderr:  # type: ignore[union-attr]
             stderr_chunks.append(line)
 
-    threading.Thread(target=drain_stderr, daemon=True).start()
+    stderr_worker = threading.Thread(target=drain_stderr, daemon=True)
+    stderr_worker.start()
 
     def send(msg: dict) -> None:
         proc.stdin.write(json.dumps(msg) + "\n")  # type: ignore[union-attr]
@@ -683,6 +709,13 @@ def _probe_mcp_tools(cfg: RunConfig, timeout: float = 60.0) -> list[str]:
         proc.wait(timeout=10)
     except Exception:  # noqa: BLE001 - teardown is best-effort
         proc.kill()
+        proc.wait(timeout=10)
+    finally:
+        worker.join(timeout=1)
+        stderr_worker.join(timeout=1)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
 
     msg = result.get("msg")
     if msg is None:
@@ -774,6 +807,7 @@ def mcp_env_for(cfg: RunConfig, live_dir: Path | None,
         # The MCP tool server registers tools from this; registration is the real gate.
         "NAVGPT_CONDITION": cfg.condition,
         "NAVGPT_VLA_URL": cfg.vla_url,
+        "NAVGPT_VLA_VIEW_NUM": str(cfg.vla_view_num),
         "NAVGPT_VLA_MAX_STEPS": str(cfg.vla_max_steps_per_call),
         "NAVGPT_VLA_MAP": "1" if cfg.vla_map_enabled() else "0",
         "NAVGPT_PLACE_LISTING_MAX": str(cfg.place_listing_max),
@@ -782,6 +816,9 @@ def mcp_env_for(cfg: RunConfig, live_dir: Path | None,
         "NAVGPT_MAX_KEYFRAMES": str(cfg.max_keyframes),
         "NAVGPT_LABEL_NEAR_M": str(cfg.label_near_m),
     }
+    if cfg.platform == "go2":
+        env = {**child_env(), "NAVGPT_SERVER_URL": cfg.env_url, "NAVGPT_CONDITION": cfg.condition,
+               "NAVGPT_GO2_TOOL_TIMEOUT_S": str(cfg.go2_tool_timeout_s)}
     if labels_path is not None:
         # The MCP tool server holds the place names; the NavGPT Environment service has never seen one. Without
         # this, episode_places records the geometry and drops every name and caption.
@@ -1056,8 +1093,10 @@ async def _run_episode(adapter, cfg: RunConfig, index: int, run_dir: Path) -> di
 
 
 async def run_eval(adapter, cfg: RunConfig) -> dict[str, Any]:
-    """Run (or resume) one evaluation. Requested episodes that already have a
-    scored record in the run dir's summary are kept; the rest are run."""
+    """Run one robot task or resume an evaluation's unscored episodes."""
+    if cfg.platform == "go2":
+        from navgpt.robot.task import run
+        return await run(adapter, cfg)
     # Absolute: the SDK runs each session with cwd=ctx.workdir, so a relative
     # run dir would make the MCP tool server's NAVGPT_LIVE_DIR resolve inside the
     # per-episode workdir instead of here.

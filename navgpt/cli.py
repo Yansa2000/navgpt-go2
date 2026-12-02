@@ -69,11 +69,19 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--shard", type=_shard, help="run shard I of N (interleaved episodes)")
     run.add_argument("--env-url", help="override environment.url (one per shard)")
     run.add_argument("--vla-url", help="override vla.url (one per shard)")
+    for command in (launch, run):
+        command.add_argument("--web-instruction", action="store_true",
+                             help="accept successive task instructions in the Go2 viewer")
 
     experiment(sub.add_parser("preflight", help="check services, tools and model; spend nothing"))
     experiment(sub.add_parser("merge", help="merge the shards of a sharded run"))
     experiment(sub.add_parser("check-data", help="check episodes, dense GT and scene files"))
     experiment(sub.add_parser("check-checkpoint", help="check the configured NavGPT3 checkpoint"))
+
+    accept = sub.add_parser("accept-go2-vla", help="run single-front scenario acceptance without robot motion")
+    experiment(accept)
+    accept.add_argument("--cases", required=True, help="YAML with real front-image sequences and measured expectations")
+    accept.add_argument("--output", default="outputs/go2_vla_acceptance.json", help="acceptance JSON report")
 
     view = sub.add_parser("view", help="browse results in a browser (read-only)")
     view.add_argument("--output-root", default="outputs")
@@ -117,6 +125,15 @@ def main(argv=None) -> int:
 
     try:
         settings = load(args.config, args.paths)
+        if getattr(args, "web_instruction", False) and settings.data.get("platform") != "go2":
+            raise SettingsError("--web-instruction is only available for Go2")
+
+        if settings.data.get("platform") == "go2" and args.command in ("merge", "check-data"):
+            raise SettingsError("this command is only available for simulation")
+
+        if args.command == "accept-go2-vla":
+            from .vla.acceptance import accept
+            return _report(accept, settings, args.cases, args.output)
 
         if args.command == "check-data":
             from .environment.datasets import check_dataset
@@ -138,6 +155,9 @@ def main(argv=None) -> int:
             return launch(settings, args)
 
         cfg = settings.run_config()
+        if cfg.platform == "go2":
+            from .robot.task import install_signal_handlers
+            install_signal_handlers()
         if args.command == "merge":
             from .planner.merge import merge_runs
             root = Path(cfg.output_root)
@@ -153,6 +173,9 @@ def main(argv=None) -> int:
             return 0
 
         if args.command == "run":
+            cfg.go2_wait_for_instruction = args.web_instruction
+            if cfg.platform == "go2" and (args.episodes or args.shard or args.vla_url):
+                raise SettingsError("Go2 runs one task; episodes, shards and VLA overrides are unavailable")
             if args.episodes:
                 cfg.episodes = args.episodes
             if args.shard:
@@ -181,6 +204,9 @@ def main(argv=None) -> int:
     except SettingsError as exc:
         print("navgpt: {}".format(exc), file=sys.stderr)
         return 2
+    except asyncio.CancelledError as exc:
+        print('navgpt: task cancelled: ' + str(exc), file=sys.stderr)
+        return 130
     except KeyboardInterrupt:
         print("\nnavgpt: interrupted", file=sys.stderr)
         return 130

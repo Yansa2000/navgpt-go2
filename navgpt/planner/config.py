@@ -36,6 +36,15 @@ INTERFACES = ("standard", "reference", "text_labels", "small_digits",
 @dataclass
 class RunConfig:
     # ── what to run ──
+    platform: str = "simulation"
+    robot_instruction: str = ""
+    go2_wait_for_instruction: bool = False
+    robot_config_digest: str = ""
+    go2_tool_timeout_s: float = 660
+    go2_stop_timeout_s: float = 25
+    go2_vla_enabled: bool = False
+    go2_vla_options: dict = field(default_factory=dict)
+    go2_vla_scale: list = field(default_factory=list)
     dataset: str = "r2r"
     dataset_info: dict = field(default_factory=dict)
     split: str = "val_unseen"
@@ -49,6 +58,8 @@ class RunConfig:
     base_url: str = "http://127.0.0.1:8001/v1"
     api_key_env: str | None = None
     request_timeout_s: float = 120.0
+    request_max_retries: int = 2
+    request_retry_delay_s: float = 1.0
     max_tokens: int = 2048
     temperature: float = 0.2
     image_max_edge: int = 448
@@ -59,12 +70,13 @@ class RunConfig:
     extra_body: dict = field(default_factory=dict)
     env_url: str = "http://127.0.0.1:9200"
     vla_url: str = "http://127.0.0.1:8000"
+    vla_view_num: int = 4
     verb_prefix: str = "r2rce"
 
     # ── limits ──
-    max_turns: int = 200
+    max_turns: int | None = 200
     step_budget: int = 500
-    episode_timeout: int = 2400
+    episode_timeout: int | None = 2400
     max_budget_usd: float | None = 5.0
     """Per-episode USD ceiling for the Claude runtime. None disables it; the
     Codex estimates cost from user-supplied rates but cannot enforce a USD cap;

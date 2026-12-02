@@ -1,0 +1,106 @@
+# Go2 前向 RGB-D 真机配置。参数单位见各项注释；相机外参和运动限值须按现场标定。
+# 三个环境配置与当前未实现事项见 docs/GO2_REAL_ROBOT.md。
+platform: go2  # 运行平台；go2 使用真机服务和独立工具清单
+name: go2_forward  # 实验名，用于输出目录及启动日志命名
+
+robot:
+  # Go2 服务、相机及控制器参数；下列运动数值需按现场标定
+  url: http://127.0.0.1:9300  # 机器人 HTTP 服务地址；同时决定服务监听主机/端口和 Planner 连接地址
+  instruction: 从当前位置观察环境，按指令前进，到达目标后停止。  # 本次任务的完整指令；任务从机器人当前位置开始
+  body_dimensions_m:  # 站立外廓，单位为米，供服务端几何净空计算使用
+    length: 0.70  # 前后方向
+    width: 0.31  # 左右方向
+    height: 0.40  # 地面到机身顶部
+  # 平地前向净空检查。标定相机外参后，填写下列三项以启用。
+  # forward_clearance:
+  #   floor_z_m:  # 平地在机体坐标系内的 Z 坐标，米
+  #   margin_m:  # 侧方、上方和前方各自的余量，米
+  #   min_depth_m:  # 本机对齐深度图可用的最近光轴深度，米
+  network_interface: enp2s0  # 与 Go2 DDS 网络相连的本机网卡名称，按 ip -brief address 的实际结果填写
+  state_topic: rt/sportmodestate  # 高层运动状态 DDS 话题；需确认本机型/固件实际发布此话题
+  remote_topic: rt/wirelesscontroller  # 人工接管检测的 WirelessController_ DDS 话题，需按固件现场确认
+  remote_takeover_key_mask: 65535  # 接管按键位掩码，默认任意按键触发；置位含义须按实际遥控器确认
+  remote_axis_deadzone: 0.10  # 任意 lx/ly/rx/ry 摇杆绝对值超过该值即撤销任务、停车并锁定，松开不恢复
+  require_remote_feedback: false  # 遥控反馈为可选；收到接管输入时仍撤销任务
+  remote_max_age_s: 0.5  # 遥控反馈最大接收年龄，秒；require_remote_feedback=true 时，缺失/超龄拒绝运动
+  rpc_timeout_s: 1.0  # SDK 单次 RPC 超时，秒；用于 ObstaclesAvoidClient.SetTimeout
+  place_spacing_m: 2.5  # 自动转弯节点与已有节点的最小间距（米）；也用于坐标选点匹配，不会沿直路等距建点
+  place_snap_frac: 0.6  # 已有节点吸附半径/最小间距，范围 (0,1)；不作为真实到达容差
+  place_max_nodes: 0  # 0 不限制关键节点数量；正整数可设上限，已有 ID 和位置保持稳定
+  odometry_source: sdk  # sdk 使用反馈位置和 IMU 建立启动局部坐标；external 使用外部输入；均不是 SLAM 地图
+  sdk_time_latency_bound_s: 0.02  # DDS 采样到主机交付的基础延迟上界假设，秒；需现场确认
+  camera_time_latency_bound_s: 0.02  # 相机采样到主机交付的基础延迟上界假设，秒；用于保守估算样本年龄
+  clock_jump_s: 0.5  # 设备时间增量与主机时间增量的最大差异，秒；超过或倒退锁定服务
+  rgbd_max_skew_s: 0.03  # 同一 frameset 内 RGB 与深度采样时间最大差异，秒；要求同一时间域
+  pose_pair_max_error_s: 0.10  # 图像与位姿配对时间误差上界，秒；包含源时钟映射的不确定度
+  odometry_max_speed_mps: 2.0  # SDK 位姿连续性检查的平移速度上限，米/秒；不是发送速度上限
+  odometry_max_yaw_rps: 4.0  # SDK 位姿连续性检查的转动速度上限，弧度/秒
+  odometry_jump_margin_m: 0.05  # 相邻反馈位置跳变检查的额外容差，米；异常跳变不自动重置原点
+  odometry_jump_margin_rad: 0.10  # 相邻反馈朝向跳变检查的额外容差，弧度
+  vla_enabled: true  # 启用单前向 navigate_by_instruction；须通过 accept-go2-vla 场景验收；false 时仅使用其余八个工具
+  vla_max_cycles: 3  # 每次指令工具最多执行的“取前图→推理→短前缀移动→停稳”循环数
+  vla_request_timeout_s: 30.0  # 单次 VLA 网络请求超时，秒；推理期间控制器仍检查取消/时效
+  vla_call_timeout_s: 180.0  # 一次 VLA 工具调用的总时限，秒；HTTP/MCP 时限由统一策略推导
+  vla_prediction_max_age_s: 20.0  # 预测参考图像在执行前允许的最大年龄，秒；推理过慢会丢弃结果
+  vla_waypoint_index: 1  # 累计航点索引，从 0 开始；3 为第四个航点
+  vla_min_turn_deg: 15.0  # 超过朝向容差才转向，闭环转角下限为 15 度；0 关闭下限
+  vla_max_turn_rad: 0.50  # 每个循环最多执行的转向幅度，弧度；超出时先只转向再重新取图推理
+  vla_pose_drift_m: 0.03  # 推理期间/执行前相对参考位姿允许的最大平移漂移，米
+  vla_pose_drift_rad: 0.05  # 推理期间/执行前相对参考朝向允许的最大漂移，弧度
+  vla_waypoint_scale: [1.0, 1.0, 1.0]  # 原始米制航点 x/y/yaw 的额外标定增益；1 为不缩放，需验证真实模型效果
+  primitive_step_m: 0.10  # 基础动作 1 的前进距离，米；仍由位姿反馈闭环执行
+  primitive_turn_deg: 10.0  # 基础动作 2/3 的左/右转角绝对值，度，范围 (0, 360]
+
+  camera:  # 常驻 D455 RGB-D 采集；彩色与深度使用同一分辨率和帧率
+    serial: ''  # D455 设备序列号；空字符串由 SDK 选择可用设备，多相机时应明确指定
+    width: 640  # 采集宽度，像素；须为相机支持的彩色/深度流配置
+    height: 480  # 采集高度，像素
+    fps: 30  # 采集帧率，帧/秒；不代表控制周期或 VLA 推理频率
+    # 相机光学坐标：x 右、y 下、z 前；机体坐标：x 前、y 左、z 上。
+    # 前端安装示例：以机身占地中心为原点，光心 x 取半个机身长（+0.35 m），z 取 +0.45 m。
+    # 净空计算前需实测光心偏移和安装角度，尤其是光心与机身前缘的间距。
+    # 旋转位于左上 3×3，平移为最后一列，最后一行固定为 [0, 0, 0, 1]。
+    camera_to_body:  # 光学坐标到机体坐标的 4×4 刚体变换：p_body = R @ p_camera + t，t 的单位为米
+      - [0, 0, 1, 0.35]
+      - [-1, 0, 0, 0]
+      - [0, -1, 0, 0.45]
+      - [0, 0, 0, 1]
+  rotation_clearance_confirmed: false  # 是否已现场确认机体旋转净空；false 会拒绝扫描和含转向的动作，不会自动检测侧后方净空
+  max_velocity_mps: 0.15  # 前进速度上限，米/秒；横移另有限速
+  max_yaw_rps: 0.3  # 转向/航向修正角速度上限，弧度/秒；逆时针为正
+  period_s: 0.05  # 控制检查和速度发送的周期，秒；位移由位姿反馈计算，不按等待时长推算
+  action_timeout_s: 45.0  # 一次相对移动、完整扫描或整批基础动作共用的控制时限，秒；末尾停车确认/附图还有独立等待
+  # 同时检查设备采样时间映射后的年龄和主机交付年龄；映射依赖已配置并现场确认的延迟上界。
+  max_age_s: 0.3  # RGB-D、连续里程计和 SDK 状态允许的最大数据年龄，秒；超龄会拒绝或停止运动
+  frame_timeout_s: 2.0  # 启动检查、观察和转向停稳后等待新帧的最长时间，秒
+  feedback_recovery_timeout_s: 10.0  # 运动暂停后等待新鲜反馈恢复的上限，秒
+  turn_no_progress_timeout_s: 8.0  # 转向无有效角度进展时停车；始终启用
+  turn_progress_min_deg: 2.0  # 每累计收敛两度刷新转向进展计时
+  retrace_segment_max_m: 0.6  # 返程每段选点覆盖的记录路径长度上限，米
+  position_tolerance_m: 0.03  # 前进剩余距离的到达容差，米；进入容差后停车确认
+  yaw_tolerance_rad: 0.03  # 转向到达容差，弧度；用于相对转向和扫描各朝向
+  relative_min_turn_deg: 5.0  # navigate_relative 非零转向的闭环最小转角，度；0 关闭下限
+  heading_limit_rad: 0.2  # 前进时允许的最大航向偏差，弧度；超过后停车，不继续修正前进
+  lateral_tolerance_m: 0.08  # 前进轨迹相对该段起点及目标方向的最大横向偏差，米；超过后停车
+  stop_timeout_s: 2.0  # 发起 StopMove 后的反馈确认窗口，秒；SDK 调用自身另受 rpc_timeout_s 约束
+  stop_velocity_mps: 0.02  # 确认停稳时各平移速度分量的绝对值上限，米/秒
+  stop_yaw_rps: 0.03  # 确认停稳时偏航角速度的绝对值上限，弧度/秒
+  stop_hold_s: 0.3  # 新鲜速度反馈连续低于上述阈值的保持时间，秒；至少需两次新样本，应小于停车确认窗口
+  heartbeat_timeout_s: 5.0  # Planner 心跳最大间隔，秒；活动运动期间超时将取消并请求停车
+
+vla:  # 单前向 VLA 推理服务；机器人服务调用 /predict，直接使用航点，不执行 Habitat teleport
+  view_num: 1  # VLA 服务输入视角数：1 仅前图，4 为前/右/后/左；省略时默认为 4
+  url: http://127.0.0.1:28473  # 独立 VLA HTTP 服务地址；服务与客户端须使用相同端口和视角数
+  checkpoint: navgpt3-4b  # 模型目录继续从 configs/paths.yaml 的 checkpoints.navgpt3-4b 解析，验收会核对实际加载路径
+
+planner:  # 高层 Planner 配置；由大模型使用下面列出的真机工具
+  runtime: codex  # Planner 后端：codex、claude 或 openai_compatible；对应凭据需预先配置
+  model: gpt-6.1-sol  # 所选 Planner 后端提供的模型标识，与 VLA 权重目录独立
+  effort: medium  # Planner 推理强度；可选值由所选后端校验
+  max_turns: null  # 不限制 Planner 会话轮数
+  episode_timeout_s: null  # 整个真机 Planner 任务无总时限
+  max_budget_usd: null  # 单任务美元预算；null 表示不设美元上限，codex/openai_compatible 当前须为 null
+
+output:  # 任务日志与已交付图像的保存设置
+  dir: outputs  # 输出根目录；每次任务保存到 <dir>/<name>/<task_id>/，相对路径以启动目录为准
+  save_frames: true  # 是否将交付给 Planner 的图像保存到任务日志目录；false 仍保留任务内 observe_node 临时证据

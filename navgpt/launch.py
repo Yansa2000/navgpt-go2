@@ -87,8 +87,13 @@ def _vla_mismatch(info: dict, options: dict) -> str | None:
     want = os.path.basename(options["model_path"])
     if info.get("model_version") != want:
         return "it serves {!r}, this experiment needs {!r}".format(info.get("model_version"), want)
-    for key in ("max_nav_vis_tokens", "frame_cache"):
-        if key in options and key in info and info[key] != options[key]:
+    served_views, wanted_views = info.get("view_num", 4), options.get("view_num", 4)
+    if type(served_views) is not int or served_views != wanted_views:
+        return "view_num is {!r}, this experiment needs {!r}".format(served_views, wanted_views)
+    for key in ("max_nav_vis_tokens", "frame_cache", "camera_weights", "camera_names"):
+        if key in ("camera_weights", "camera_names") and options.get(key) is None:
+            continue
+        if key in options and (key in info or key in ("camera_weights", "camera_names")) and info.get(key) != options[key]:
             return "{} is {!r}, this experiment needs {!r}".format(key, info[key], options[key])
     return None
 
@@ -237,6 +242,9 @@ def launch(settings: Settings, args) -> int:
     from .planner.config import needs_vla
 
     cfg = settings.run_config()
+    if cfg.platform == "go2":
+        from .robot.task import launch
+        return launch(settings, args)
     gpus = args.gpus if args.gpus is not None else settings.gpus
     uses_vla = not settings.has_planner or needs_vla(cfg.condition)
     logs = Path(cfg.output_root) / ".launch" / cfg.run_name

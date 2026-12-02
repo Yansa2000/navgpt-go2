@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(go2_camera LANGUAGES CXX)
+find_package(realsense2 REQUIRED)
+find_package(ZLIB REQUIRED)
+add_executable(go2_camera go2_camera.cpp)
+target_compile_features(go2_camera PRIVATE cxx_std_17)
+target_compile_options(go2_camera PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(go2_camera PRIVATE realsense2::realsense2 ZLIB::ZLIB)

@@ -1,0 +1,63 @@
+"""Go2 robot service. Hardware dependencies are imported only on service startup."""
+
+MAX_LATERAL_DISTANCE_M = .30
+
+GO2_TOOL_DESCRIPTIONS = {
+    'observe_forward': (
+        '获取前向 RGB 图，并附采集时间和任务内地点列表。观察时机器人保持朝向。'
+        'pose_context 是接收时的位姿，paired_pose 是可用时与采集时刻配对的里程计位姿。'
+        '普通观察可传 clearance_distance_m 查询直行净空，返回 clear、blocked 或 unknown。'
+        '需要额外停稳核对时可传 confirm_stop=true，返回前向画面、位姿和已走轨迹。'
+        'confirm_stop=true 与 clearance_distance_m 互斥。'
+    ),
+    'scan_surroundings': (
+        '原地依次采集相对起始朝向 0、90、180、270 度前视图，并尝试恢复起始朝向。'
+        '每张图附 view_index、方向标签和 turn_deg；turn_deg 已按该图采集位姿与扫描结束位姿计算，'
+        '正值左转、负值右转。选择目标图后直接使用其 turn_deg，不要按图序推算或自行反转符号。'
+        '角度只适用于扫描结束位姿，后续转向后不可直接复用；角度不可用时重新观察。'
+        '各图采集时刻不同。反馈须为新鲜数据，前一次停车命令须已成功发送。'
+        '前方受阻且周围路线未知时，用扫描寻找安全绕行路线。检查扫描状态、最终位姿和 stop_confirmed。'
+    ),
+    'observe_node': (
+        '省略 place 时分页列出任务内的里程计地点，offset 为分页起点；传入整数地点 ID 时回看该地点的已有图像和采集信息。'
+        '不移动、不补拍，地点 ID 在本任务内稳定。'
+    ),
+    'annotate_node': (
+        '为已观察到的地标记录名称、说明和可选任务子句。place 可为已有地点 ID 或 [x,y]。'
+        '省略时复用当前位置 0.75 米内的地点或创建新地点。当前站立位置作为返程锚点；起点锚点固定，不会被标注修改。'
+        '起点和显著的行进转弯会自动形成地点。'
+    ),
+    'navigate_to_node': (
+        '沿已经走过的路线返回。target 可为已有地点 ID、名称或匹配已有地点的 [x,y]。'
+        '返回已记录地点前，结合当前位置、目标距离和最新画面选择方式。'
+        '目标附近有可见且可通行的接近路线时，使用 navigate_relative 分段靠近并核对位置；'
+        '需要沿已走路线回溯时，使用本工具。'
+        '同名时选最近的。启用 VLA 时可用 wp N 访问已执行的反馈航点。'
+        '返回实际行走的 [x,y] 轨迹。坐标相对启动时的里程计原点，x 向前，y 向左，单位米。检查 arrived 和 stop_confirmed。'
+    ),
+    'navigate_relative': (
+        '先按 turn_deg 转向，正角度逆时针，再前进 distance_m 米。'
+        '返回已记录地点时，若目标附近有可见且可通行的接近路线，可用本工具分段靠近并核对位置。'
+        '转角为 0 时直行，距离为 0 时只转向。小于配置下限的非零转角会按原方向提高。'
+        'distance_m 为负时要求 turn_deg=0，只能沿当前朝向已走过的直线原路倒退。检查 actual_forward_m。'
+        '可选 lateral_m 用于保持朝向的纯横移，左正右负，受配置的距离上限约束。'
+        '横移时 turn_deg 和 distance_m 必须都为 0。检查 actual_lateral_m。'
+        '使用新鲜的 RGB-D 和连续里程计。几何深度净空检查是否启用见服务能力反馈。'
+        '检查实际转角、位移和 reason。stop_command_sent=true 表示停车命令已发送，stop_confirmed=null 表示延后停稳确认。'
+    ),
+    'cancel_motion': '取消正在执行的运动并请求停车。检查返回状态；取消后本任务无法自动恢复。',
+    'terminate_episode': '仅支持 where="here"。在当前位置确认停稳后结束任务。success 是 Planner 根据证据判断的任务结果，true 为成功，false 为失败。',
+    'navigate_by_instruction': (
+        '将一个局部路段交给单前向 VLA。用一句短指令同时描述下一步动作和可见停点或距离。'
+        '终点必须无歧义。有多个相似地点时，用方向、顺序或可见地标明确区分。'
+        'VLA 只执行有限路段。用图像和里程计核实终点，检查停车命令反馈；'
+        'status=succeeded、continuation_required 和 vla_stop_suggested 都只是执行反馈。'
+        '如果 status=partial 且停车命令有效，下一步调用 observe_forward() 重新观察，即使结果已经附图。'
+        '按最新位姿和朝向规划剩余路段，计入已执行的转角和距离。停车命令失败时暂停后续运动。'
+    ),
+}
+GO2_TOOLS = tuple(name for name in GO2_TOOL_DESCRIPTIONS if name != 'navigate_by_instruction')
+
+
+def tool_names(vla_enabled=False):
+    return GO2_TOOLS + (('navigate_by_instruction',) if vla_enabled else ())

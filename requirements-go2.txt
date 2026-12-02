@@ -1,0 +1,6 @@
+# Install in the robot service environment only, alongside this package.
+# python -m pip install -e ../unitree_sdk2_python
+numpy>=1.24
+pillow>=10
+pyyaml>=6
+pyrealsense2

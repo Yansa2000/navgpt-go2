@@ -84,6 +84,8 @@ LIVE_DIR = Path(os.environ["NAVGPT_LIVE_DIR"]) if os.environ.get("NAVGPT_LIVE_DI
 # harness runs permission_mode="bypassPermissions", so allowed_tools cannot
 # withhold a tool that has been registered.
 CONDITION = os.environ.get("NAVGPT_CONDITION", "planner_basic")
+if CONDITION in ("go2", "go2_vla"):
+    raise ValueError("Use navgpt.planner.tools.go2_mcp for Go2 tasks")
 VLA_URL = os.environ.get("NAVGPT_VLA_URL", "http://127.0.0.1:8000")
 VLA_MAX_STEPS = int(os.environ.get("NAVGPT_VLA_MAX_STEPS", "200"))  # 0 = uncapped
 # End navigate_by_instruction with the top-down map. The default follows the
@@ -208,10 +210,11 @@ def _live_frame(png: bytes, label: str | None = None, kind: str = "view") -> Non
     if LIVE_DIR is None:
         return
     LIVE_DIR.mkdir(parents=True, exist_ok=True)
-    data, ext = _encode_live(png)
+    data, ext = (png, "png") if kind == "depth" else _encode_live(png)
     f = LIVE_DIR / "obs_{:04d}_step{:03d}.{}".format(_obs_count, _steps_taken, ext)
     location = save_frame(f, data)
-    save_frame(LIVE_DIR / ("latest." + ext), data)
+    if kind != "depth":
+        save_frame(LIVE_DIR / ("latest." + ext), data)
     _recent_frames.append(location)
     del _recent_frames[:-8]         # one look is at most 5 frames; keep a little slack
     try:
@@ -279,7 +282,8 @@ _presentation_by_hash = {}
 def _lazy_vla():
     global _vla
     if _vla is None:
-        _vla = _sibling("vla_client", "NavGPTVLAClient")(VLA_URL)
+        _vla = _sibling("vla_client", "NavGPTVLAClient")(
+            VLA_URL, view_num=int(os.environ.get("NAVGPT_VLA_VIEW_NUM", "4")))
     return _vla
 
 
@@ -1416,18 +1420,18 @@ _ADD_PLACE_DESC = (
     "walked away and forgotten: what is around it, which way the exits go, what "
     "made you notice it. Keep the caption under about 120 characters.\n"
     "\n"
-    "New places appear on their own as you cover new ground, and the result of "
-    "every move tells you when one has appeared without a name. Name it then, while "
-    "you are standing there — a place called \"place 7\" is no use to you later, "
-    "and the caption is the whole difference between a map and a memory.\n"
+    "Automatic places mark significant walking turns. Record observed semantic "
+    "landmarks such as doorways, junctions and required destinations with this tool. "
+    "With place omitted, it creates a node where you stand or reuses one within "
+    "0.75 metres. Straight travel alone does not create places.\n"
     "\n"
     "You can also name somewhere the moment you decide it matters, without waiting "
     "to be asked: if you think you have arrived at the endpoint the instruction "
     "describes, name it BEFORE you look any further. Then, if the search turns out "
     "to be wrong, you can walk back to it and stop there.\n"
     "\n"
-    "The label describes WHERE YOU ARE STANDING. It attaches to the place nearest "
-    "you, and the result says which and how far away it was.\n"
+    "The label describes WHERE YOU ARE STANDING. Pass a place ID explicitly "
+    "only to label an existing node.\n"
     "\n"
     "It does not move the robot."
 )
@@ -1469,13 +1473,19 @@ def add_place(name: str, caption: str = "", place: Any = None,
     if not str(name).strip():
         return ["a place needs a name — something you will recognise later, like "
                 '"kitchen doorway"']
+    created = None
+    if place is None:
+        try:
+            created = _call("{}__create_place".format(VERB_PREFIX), {})['place']
+        except Exception as exc:
+            return ["cannot record this place ({})".format(exc)]
     payload = _fetch_places()
     if not payload or not payload.get("places"):
         return ["no places yet — they appear as you travel"]
 
     target = None
     if place is None:
-        target = _label_target(payload)
+        target = created
     elif isinstance(place, (list, tuple)) and len(place) == 2:
         best, best_d = None, None
         for pl in payload["places"]:

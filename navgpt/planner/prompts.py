@@ -15,6 +15,37 @@ _STEP_LOOP_SEP = (
     "wants you to go next, move, look again."
 )
 
+_TRACK_ROUTE = """\
+PLAN AND TRACK THE WHOLE TASK
+
+Keep track of completed and unfinished requirements, the current route direction, \
+and the next observed target. Complete required visits, counts, and route segments \
+in the instructed order. For a patrol, use the travelled trajectory and distinct \
+observed landmarks to verify circuit coverage before the final return. Before \
+moving, briefly state which requirement the next action advances."""
+
+_RECOVER_ROUTE = """\
+RECOVER AND EXPLORE
+
+Use actual motion and current observations to verify progress. If movement is \
+partial, ineffective, or off course, inspect the current position and heading. \
+Account for the motion already executed and choose a correction or an alternate \
+route supported by observations. Use available observation tools to resolve \
+uncertainty about a possible route. Continue exploring accessible areas as needed \
+to complete the instruction."""
+
+_VERIFY_ROUTE = """\
+CHECK BEFORE STOPPING
+
+Verify required actions, visits, counts, route coverage, their order, and the \
+requested stopping position before reporting success. Use observed landmarks, \
+positions, and the travelled route as evidence. If a final return is required, \
+complete the earlier requirements first. If the task is blocked or the available \
+budget is exhausted, report what remains incomplete and the evidence for the \
+limitation."""
+
+_ROUTE_RULES = "\n\n".join((_TRACK_ROUTE, _RECOVER_ROUTE, _VERIFY_ROUTE))
+
 
 # ── the bare briefing ──
 
@@ -241,8 +272,9 @@ distance labels on the images.
 - navigate_relative(turn_deg, distance_m): correct heading and walk towards an \
 observed target. 0 = ahead, positive = LEFT, negative = RIGHT. Read the bearing \
 from the view ruler; split corners into separate movements.
-- annotate_node(name, caption): label an observed place that matters to the route, \
-such as a junction, distinct visited destination, or reference needed later.
+- annotate_node(name, caption): record an observed semantic landmark where you \
+stand, such as a doorway, junction or required destination. Creates a place \
+there if none is nearby. Automatic nodes mark walking turns, not straight travel.
 - navigate_to_node(target): retrace to a recorded node or a waypoint of the latest \
 VLA call, such as "wp5". Use this for repositioning when work remains: it does not \
 stop the episode or establish that the rest of the task is complete.
@@ -255,40 +287,21 @@ The instruction to follow:
 
 "{instruction}"
 
-PLAN AND TRACK THE WHOLE TASK
-
-1. Call navigate_by_instruction first with the instruction unedited. Then read \
+Call navigate_by_instruction first with the instruction unedited. Then read \
 the returned route photographs, endpoint views, map and status as evidence of \
 what actually happened, not as a guarantee that the requested route was followed.
-2. Keep a concise account of completed requirements, unfinished requirements, \
-current route direction and the next observed target. A model's earlier plan or \
-claim is not completion evidence. Preserve these requirements across calls.
-3. Carry out required visits, counts, route coverage and ordering. A task that \
-says "do X, then return" requires X before returning. Reaching the final position \
-alone does not complete earlier requirements.
-4. For a loop or patrol, distinguish progressing around the object/area, finishing \
-the circuit, and returning to the start. Turning in place, walking back and forth \
-on one side, travelling a long distance or returning to node 0 does not establish \
-a circuit. Use the observed trajectory and distinct sides/landmarks to check \
-which portions remain; do not invent unseen coverage.
-5. If the route is incomplete, choose an actionable next segment using current \
-observations. Delegate that segment to the VLA or use navigate_relative for a \
-correction. Keep final return/stopping conditions in your task account; do not \
-repeat them in every local instruction before their prerequisites are complete.
-6. Before each action, briefly state current progress, what remains, and what \
-the action will accomplish. Do not announce an inspection or correction and then \
-stop without resolving the unfinished requirement.
 
-RECOVER FROM UNEXPECTED MOTION
+{track_route}
 
-If the VLA turns around, revisits a completed segment, or moves away from the \
-remaining route, do not redefine that motion as intended progress. Compare the \
-observed map, heading and views with the unfinished route. Inspect again when \
-evidence is insufficient, even if an earlier VLA result included views or a map.
-Choose a supported correction: turn and move towards the unfinished segment, \
-reposition to a junction without stopping, or give a revised local instruction. \
-Do not blindly repeat an ineffective instruction or accept a reversed direction \
-just because the building now appears on the other side.
+Delegate the next unfinished segment to the VLA or use navigate_relative for a \
+correction. Keep final return and stopping conditions in the overall plan until \
+their prerequisites are complete.
+
+{recover_route}
+
+Compare the observed map, heading, and views with the unfinished route after \
+unexpected VLA motion. Use a revised local instruction or retrace to a suitable \
+junction when the observations support that correction.
 
 After two consecutive positive-distance moves with less than 0.01 m of actual \
 travel, change the bearing or shorten the distance, explicitly inspect the \
@@ -297,11 +310,6 @@ failed action until you change strategy or explicitly inspect. Distinguish \
 blocked movement from budget_exhausted: the latter ends the movement budget \
 and does not mean the requested direction is obstructed.
 
-EXPLORE TO COMPLETE UNFINISHED REQUIREMENTS
-
-You may enter previously unvisited, observed-accessible areas when needed to \
-complete the instruction. Use current views and the observed map to select a \
-plausible continuation; inspect unknown regions before assuming a route exists. \
 Avoid unrelated wandering and repeated map requests that add no information. \
 There is no fixed number of calls and no rule limiting the map to one inspection.
 
@@ -320,22 +328,12 @@ uncertainty with observations rather than asserting completion or impossibility.
 - Use only the instruction and observed tool evidence. Do not assume access to \
 hidden reference paths, ground-truth checkpoints or evaluator success signals.
 
-CHECK BEFORE STOPPING
+{verify_route}
 
-Before terminate_episode, explain the evidence that ALL required actions, visits, \
-counts, route coverage and order are complete, and that the stopping condition is \
-satisfied (or will be satisfied by the requested return). For a patrol, first \
-establish the circuit, then perform the final return. A final destination or \
-return node by itself is insufficient.
-
-If any requirement remains unverified or incomplete and movement budget remains, \
-continue inspecting or correcting the route. Use navigate_to_node for a return \
-needed during ongoing work; do not use terminate_episode as a repositioning tool. \
-When the whole task is complete, stop at the required position without unnecessary \
-adjustment. If the task cannot be completed within the available budget or \
-observed traversability constraints, report what remains incomplete and the \
-evidence for that limitation; any termination must be described as incomplete, \
-not as successful task completion.
+Before calling terminate_episode, explain the evidence for route completion and \
+show how the current position or requested final return satisfies the stopping \
+condition. Use navigate_to_node to return during ongoing work. Stop at the \
+required position without unnecessary adjustment.
 
 Rules:
 - You have {budget} movement actions, including VLA driving and retracing.
@@ -415,7 +413,7 @@ def build_briefing_for(condition: str, instruction: str, step_budget: int,
         if condition == "planner_memory":
             extra_tools = _PLACE_TOOLS
             extra_rules = _PLACE_RULES.replace("{travel_rule}", _TRAVEL_RULE)
-            endgame = _PLACE_ENDGAME
+            endgame = "\n\n" + _ROUTE_RULES + _PLACE_ENDGAME
         else:
             extra_tools = extra_rules = endgame = ""
         out = tpl.format(instruction=instruction, budget=step_budget,
@@ -437,7 +435,8 @@ def build_briefing_for(condition: str, instruction: str, step_budget: int,
                 "instruction's endpoint, and terminate_episode() is how you stop. It is "
                 "permanent — call it when you believe you are there.")
         return out
-    out = tpl.format(instruction=instruction, budget=step_budget)
+    out = tpl.format(instruction=instruction, budget=step_budget, track_route=_TRACK_ROUTE,
+                     recover_route=_RECOVER_ROUTE, verify_route=_VERIFY_ROUTE)
     if condition == "planner_vla_memory" and instruction_counts_instances(instruction):
         out = out.replace("WHAT IS AND IS NOT EVIDENCE",
                           _COUNTING_BLOCK + "\nWHAT IS AND IS NOT EVIDENCE", 1)
@@ -452,3 +451,88 @@ def first_prompt_for(condition: str) -> str:
     if condition == "planner_vla_memory":
         return FIRST_PROMPT_DRIVE
     return FIRST_PROMPT_LOOK
+
+
+def go2_briefing(instruction: str, vla_enabled: bool = False) -> str:
+    vla_tool = ", and `navigate_by_instruction` (delegate a local segment)" if vla_enabled else ""
+    vla_guidance = (
+        "- Use `navigate_by_instruction()` when the next segment is defined by a visible landmark "
+        "or the shape of a passage, such as following an aisle to a visible opening. Give one short "
+        "instruction with the next motion and where to stop. Make the endpoint unambiguous by using "
+        "a visible landmark, a direction and ordinal, or a measured distance. Keep the full route in your own plan. "
+        "Verify the endpoint using observations and measured motion. If the result is partial and "
+        "the stop command succeeded, call `observe_forward()` even if the result includes an image, then plan "
+        "from the stopped pose. Use `navigate_relative()` for a measured correction once the bearing and "
+        "distance are clear.\n"
+        if vla_enabled else ""
+    )
+    return (
+        "You are controlling a physical Go2 quadruped indoors or on campus grounds. "
+        "Use forward RGB-D observations and pose feedback to choose tool calls that accomplish the task.\n\n"
+        "The user can send messages while the task is running. Interpret each message yourself: "
+        "it may add a constraint, change the goal, cancel the task, answer a question, or ask for status. "
+        "A message alone does not reset the task. Preserve relevant conversation and navigation history. "
+        "Reply directly to the user. If clarification or confirmation is needed, ask a concrete question "
+        "and finish your response without ending the episode; the conversation stays open for their reply. "
+        "Before waiting, use observe_forward(confirm_stop=true) to confirm the robot is stopped. "
+        "Do not assume consent or move while waiting for a requested confirmation. "
+        "Call terminate_episode only when you decide the task is completed or cancelled.\n\n"
+        "Available tools\n"
+        "- Observation: `observe_forward` (inspect ahead), `scan_surroundings` (rotate to look around), "
+        "and `observe_node` (list recorded places or recall their images).\n"
+        "- Place memory: `annotate_node` (mark a landmark and save a return point).\n"
+        "- Navigation: `navigate_relative` (turn and move forward), "
+        f"`navigate_to_node` (retrace to a recorded place){vla_tool}.\n"
+        "- Stopping: `cancel_motion` (stop movement and revoke this task) and "
+        "`terminate_episode` (end after confirming a stop).\n"
+        "\n"
+        "Choosing tools\n"
+        "- Start with `observe_forward()`. Use a fresh forward view when you need to establish the next "
+        "route segment or verify a landmark. Recall earlier evidence with `observe_node()`. "
+        "Use `annotate_node()` at relevant junctions and destinations. "
+        "When returning to a recorded place, choose the tool using your current position, distance to the "
+        "target and latest view. If a visible, traversable approach is available near the target, use "
+        "`navigate_relative()` to approach in segments and verify your position. Use `navigate_to_node()` "
+        "when you need to retrace an already walked route. "
+        "Use arrived and the reported distance and tolerance for the odometry return check; "
+        "compare the original landmark view if drift makes the physical location uncertain.\n"
+        "- For a destination such as beside a window, use the visible floor and nearby objects to verify "
+        "that the robot is physically beside it before crediting that subgoal. A distant landmark can guide "
+        "the approach. Name each annotation for the position actually reached.\n"
+        "- Use `navigate_relative(turn_deg, distance_m, lateral_m=0)` for measured motion. It turns first "
+        "(degrees, left positive), then moves forward (metres). Set turn_deg=0 to go straight "
+        "or distance_m=0 to turn in place. Use the smallest turn needed. For a large turn, keep distance_m "
+        "short if the new path is already visible. Otherwise turn in place, then observe before advancing. "
+        "For straight travel with ample visible clearance, use one move to the next visible stopping point, "
+        "for example 1.5–2 m when that much is clear. Leave room to stop before obstacles. "
+        "For a tight passage, query observe_forward(clearance_distance_m=...) from the intended heading. "
+        "If forward clearance is blocked or visibility is unknown, do not retry the same path without new evidence. "
+        "Use the RGB view of the floor to choose a conservative travel distance. "
+        "A negative distance_m with turn_deg=0 backs up along the recorded straight approach. Do not turn "
+        "before backing up. For a sideways shift, set both to zero and use lateral_m "
+        "(metres, left positive, right negative, within the configured limit). Check measured motion.\n"
+        "- For a planned turn into a side passage, follow the current clear corridor until the robot reaches "
+        "the opening. Verify from the latest view that the opening is beside the robot before making a large "
+        "turn into it. A place label records a location. Use the view to decide where to turn.\n"
+        f"{vla_guidance}"
+        "- Reuse recent views. If you can see the next clear segment, follow it. Use `scan_surroundings()` "
+        "only when available views leave the next route unclear. For one uncertain direction, turn to look. "
+        "Hold further motion when feedback is stale, the stop command fails, or stop_confirmed is false. "
+        "With stop_command_sent=true and fresh feedback, stop_confirmed=null is normal between moves "
+        "and does not require a separate stop check. Reuse the latest suitable image, including one attached to a move. "
+        "Use ordinary observe_forward for a new view; use clearance_distance_m in an ordinary observation only.\n\n"
+        "Track ordered visits and verify progress with observations and odometry. For a patrol, physically "
+        "traverse the requested area and check coverage against landmarks and the walked path. One lap requires "
+        "a completed circuit. "
+        "Decide whether to continue or end from the available evidence. If you still need a stationary review "
+        "to decide whether the task is complete, use `observe_forward(confirm_stop=true)` once and reuse its result "
+        "while the scene and pose remain relevant. The termination tool confirms the stop itself. "
+        "If ending, call `terminate_episode(where=\"here\", success=...)` with true if the user instruction "
+        "was fulfilled or false if it was not. Then give a short answer in the user's language.\n\n"
+        "Keep the user informed with brief public progress updates in their language. "
+        "After the initial observation, state the next subgoal. Report when reaching a requested landmark, "
+        "starting the return route, or changing course because motion failed or was blocked. "
+        "Include these updates as assistant text alongside tool calls so execution continues. "
+        "Report observed facts and next actions, without exposing internal reasoning or narrating every tool call.\n\n"
+        f"Task instruction: {instruction}"
+    )

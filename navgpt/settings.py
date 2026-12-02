@@ -26,22 +26,26 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPERIMENTS_DIR = REPO_ROOT / "configs" / "experiments"
 
 KEYS = {
+    "robot": set(),  # populated below without importing hardware dependencies
     "dataset": {"name", "split", "episodes", "episodes_file", "ground_truth_split",
                 "ground_truth_file", "languages", "roles", "require_dense_gt"},
     "environment": {"url", "max_steps", "forward_view_px", "panorama_view_px",
                     "turn_angle_deg", "step_size_m", "allow_sliding", "backend",
                     "scene_dataset_config", "camera_height", "scene_root", "gaussian_transform"},
     "vla": {"url", "checkpoint", "visual_token_budget", "frame_cache",
-            "gpu_memory_fraction", "seed"},
+            "gpu_memory_fraction", "seed", "view_num", "camera_weights", "camera_names", "require_acceptance"},
     "planner": {"runtime", "model", "effort", "service_tier", "tools", "max_turns",
                 "episode_timeout_s", "max_budget_usd", "base_url", "api_key_env",
-                "request_timeout_s", "max_tokens", "temperature", "image_max_edge", "extra_body",
+                "request_timeout_s", "request_max_retries", "request_retry_delay_s",
+                "max_tokens", "temperature", "image_max_edge", "extra_body",
                 "context_budget_tokens", "context_recent_turns", "context_memory_chars"},
     "harness": {"interface", "review_every", "route_finding", "vla_steps_per_call"},
     "output": {"dir", "save_frames"},
 }
+from .robot.config import ROBOT_KEYS
+KEYS["robot"] = ROBOT_KEYS
 DOCS = "docs/USAGE.md#experiment-configs"
-TOP_LEVEL = set(KEYS) | {"name", "gpus"}
+TOP_LEVEL = set(KEYS) | {"name", "gpus", "platform"}
 EFFORTS = {"claude": ("low", "medium", "high", "xhigh", "max"),
            "codex": ("none", "minimal", "low", "medium", "high", "xhigh"),
            "openai_compatible": ("none", "minimal", "low", "medium", "high", "xhigh")}
@@ -79,6 +83,14 @@ def _validate(data: dict, source: Path) -> None:
         if extra:
             raise SettingsError("{}: unknown {} key(s) {}; allowed: {} (see {})".format(
                 source, section, sorted(extra), sorted(allowed), DOCS))
+    if data.get("platform", "simulation") not in ("simulation", "go2"):
+        raise SettingsError("platform must be simulation or go2")
+    from .vla.views import validate_camera_config
+    vla = data.get("vla") or {}
+    try:
+        validate_camera_config(vla.get("view_num", 4), vla.get("camera_weights"), vla.get("camera_names"))
+    except ValueError as exc:
+        raise SettingsError(str(exc)) from None
     if "gpus" in data:
         check_gpus(data["gpus"], "{}: gpus".format(source))
 
@@ -230,6 +242,30 @@ class Settings:
             output_root=str(output.get("dir", RunConfig.output_root)),
             live=bool(output.get("save_frames", False)),
         )
+        cfg.vla_view_num = vla.get("view_num", 4)
+        cfg.platform = self.data.get("platform", "simulation")
+        if cfg.platform == "go2":
+            if not self.has_planner:
+                raise SettingsError("Go2 requires a Planner")
+            robot = self.section("robot")
+            cfg.env_url = str(robot.get("url", "http://127.0.0.1:9300"))
+            cfg.robot_instruction = str(robot.get("instruction", ""))
+            if not cfg.robot_instruction.strip():
+                raise SettingsError("robot.instruction is required")
+            cfg.verb_prefix = 'go2'
+            cfg.go2_vla_enabled = robot.get('vla_enabled', False)
+            if type(cfg.go2_vla_enabled) is not bool:
+                raise SettingsError('robot.vla_enabled must be boolean')
+            if cfg.go2_vla_enabled and cfg.vla_view_num != 1:
+                raise SettingsError('Go2 VLA bridge requires vla.view_num=1')
+            from .robot.config import config_digest
+            cfg.robot_config_digest = config_digest(robot)
+            from .robot.policy import tool_timeout_s, stop_budget_s
+            cfg.go2_tool_timeout_s = tool_timeout_s(robot)
+            cfg.go2_stop_timeout_s = stop_budget_s(robot)
+            if cfg.go2_vla_enabled:
+                cfg.go2_vla_options = self.vla_options()
+                cfg.go2_vla_scale = list(robot['vla_waypoint_scale'])
         cfg.require_dense_gt = ds.get("require_dense_gt", True)
         if not isinstance(cfg.require_dense_gt, bool):
             raise SettingsError("dataset.require_dense_gt must be a boolean")
@@ -251,6 +287,8 @@ class Settings:
             cfg.base_url = str(planner.get("base_url", cfg.base_url)).rstrip("/")
             cfg.api_key_env = planner.get("api_key_env")
             cfg.request_timeout_s = float(planner.get("request_timeout_s", cfg.request_timeout_s))
+            cfg.request_max_retries = int(planner.get("request_max_retries", cfg.request_max_retries))
+            cfg.request_retry_delay_s = float(planner.get("request_retry_delay_s", cfg.request_retry_delay_s))
             cfg.max_tokens = int(planner.get("max_tokens", cfg.max_tokens))
             cfg.temperature = float(planner.get("temperature", cfg.temperature))
             cfg.image_max_edge = int(planner.get("image_max_edge", cfg.image_max_edge))
@@ -262,12 +300,34 @@ class Settings:
         if cfg.effort is not None and cfg.effort not in EFFORTS[runtime]:
             raise SettingsError("planner.effort for the {} runtime must be one of {}".format(
                 runtime, ", ".join(EFFORTS[runtime])))
-        cfg.max_turns = int(planner.get("max_turns", cfg.max_turns))
-        cfg.episode_timeout = int(planner.get("episode_timeout_s", cfg.episode_timeout))
-        budget = planner.get("max_budget_usd", 5.0 if runtime == "claude" else None)
+        max_turns = planner.get("max_turns", None if cfg.platform == "go2" else cfg.max_turns)
+        if max_turns is not None:
+            cfg.max_turns = int(max_turns)
+        elif cfg.platform == "go2":
+            cfg.max_turns = None
+        else:
+            raise SettingsError("simulation planner.max_turns must be a positive integer")
+        episode_timeout = planner.get("episode_timeout_s", None if cfg.platform == "go2" else cfg.episode_timeout)
+        if episode_timeout is None:
+            if cfg.platform != "go2":
+                raise SettingsError("simulation planner.episode_timeout_s must be a positive number")
+            cfg.episode_timeout = None
+        else:
+            cfg.episode_timeout = int(episode_timeout)
+        budget = planner.get("max_budget_usd", 5.0 if runtime == "claude" and cfg.platform != "go2" else None)
         cfg.max_budget_usd = float(budget) if budget else None
-        cfg.tools = list(planner.get("tools") or ALL_TOOLS)
-        cfg.condition, cfg.capability_bundle = tool_set(cfg.tools)
+        if cfg.platform == "go2":
+            from .robot import tool_names
+            go2_tools = tool_names(cfg.go2_vla_enabled)
+            cfg.tools = list(planner.get("tools") or go2_tools)
+            if set(cfg.tools) != set(go2_tools):
+                raise SettingsError("Go2 tools must match the forward-camera tool set: " + ", ".join(go2_tools))
+            cfg.condition, cfg.capability_bundle = ("go2_vla" if cfg.go2_vla_enabled else "go2"), "full"
+            if harness:
+                raise SettingsError("Go2 does not use simulation harness settings")
+        else:
+            cfg.tools = list(planner.get("tools") or ALL_TOOLS)
+            cfg.condition, cfg.capability_bundle = tool_set(cfg.tools)
 
         cfg.interface_variant = str(harness.get("interface", "standard"))
         if cfg.interface_variant not in INTERFACES:
@@ -372,9 +432,16 @@ class Settings:
             "port": port,
             "result_path": str(Path(output.get("dir", "outputs")) / ".vla_service"),
         }
+        if self.data.get('platform') == 'go2' and self.section('robot').get('vla_enabled'):
+            required = vla.get('require_acceptance', True)
+            if type(required) is not bool:
+                raise SettingsError('vla.require_acceptance must be boolean')
+            options['require_acceptance'] = required
         for key, target in (("visual_token_budget", "max_nav_vis_tokens"),
                             ("frame_cache", "frame_cache"),
-                            ("gpu_memory_fraction", "gpu_memory_fraction")):
+                            ("gpu_memory_fraction", "gpu_memory_fraction"),
+                            ("view_num", "view_num"), ("camera_weights", "camera_weights"),
+                            ("camera_names", "camera_names")):
             if key in vla:
                 options[target] = vla[key]
         return options
