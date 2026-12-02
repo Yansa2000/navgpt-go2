@@ -143,4 +143,3 @@ def register(mcp, call, enter, frame, enable_vla=False):
     @mcp.tool(description=GO2_TOOL_DESCRIPTIONS['terminate_episode'])
     async def terminate_episode(where: str = 'here', success: bool | None = None) -> list:
         return await invoke('terminate_episode', dict(where=where, success=success))
-

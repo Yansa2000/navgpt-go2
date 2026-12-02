@@ -1,0 +1,63 @@
+gpus:
+- 1
+dataset:
+  name: r2r
+  split: wanda_plaza_patrol
+  episodes: all
+  episodes_file: /home/ys/code/NavGPT-3/data/tasks/wanda_plaza_patrol_episodes.json
+  ground_truth_file: /home/ys/code/NavGPT-3/data/tasks/wanda_plaza_patrol_gt.json
+environment:
+  backend: habitat_gs
+  scene_dataset_config: null
+  url: http://127.0.0.1:9500
+  max_steps: 3000
+  forward_view_px: 512
+  panorama_view_px: 512
+  turn_angle_deg: 15
+  step_size_m: 0.25
+  allow_sliding: true
+  camera_height: 1.25
+  scene_root: /home/ys/code/NavGPT-3/data/scenes
+  gaussian_transform: /home/ys/code/NavGPT-3/data/scenes/wanda_plaza/T_H_from_G.json
+vla:
+  url: http://127.0.0.1:28473
+  checkpoint: navgpt3-4b
+  visual_token_budget: 3072
+  frame_cache: precompute
+  seed: 20260910
+planner:
+  runtime: openai_compatible
+  model: qwen3.8-27b
+  max_turns: 200
+  episode_timeout_s: 14400
+  max_budget_usd: null
+  tools:
+  - observe_forward
+  - observe_panorama
+  - observe_map
+  - navigate_by_instruction
+  - navigate_relative
+  - navigate_to_node
+  - annotate_node
+  - terminate_episode
+  base_url: http://127.0.0.1:8001/v1
+  api_key_env: null
+  request_timeout_s: 120
+  max_tokens: 2048
+  temperature: 0.2
+  image_max_edge: 448
+  context_budget_tokens: 48000
+  context_recent_turns: 6
+  context_memory_chars: 12000
+  extra_body:
+    chat_template_kwargs:
+      enable_thinking: false
+harness:
+  interface: standard
+  review_every: 0
+  route_finding: true
+  vla_steps_per_call: 200
+output:
+  dir: outputs
+  save_frames: true
+name: wanda_plaza_qwen

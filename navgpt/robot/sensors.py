@@ -312,4 +312,3 @@ class D455:
             self.thread.join(timeout=2)
         if self.pipeline:
             self.pipeline.stop()
-

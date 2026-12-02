@@ -207,4 +207,3 @@ def validate_config(config):
             raise ValueError('robot.camera.stream_fps requires SSH and an integer between 1 and camera.fps')
     if 'camera_to_body' not in camera:
         raise ValueError('camera_to_body calibration is required')
-

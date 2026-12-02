@@ -26,3 +26,4 @@ checkpoints:
 #   environment: .envs/habitat/bin/python
 #   # For environment.backend: habitat_gs, use a Python with Habitat-GS installed.
 #   vla: .envs/vla/bin/python
+#   robot: .envs/go2/bin/python  # Go2/D455 service; requires no Habitat or VLA

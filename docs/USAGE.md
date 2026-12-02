@@ -98,7 +98,7 @@ shards. `navgpt launch --gpus` overrides it ([multi-GPU runs](#multi-gpu-runs)).
 | `episodes` | `all` | `all`, or indices such as `0-99` or `3,7` |
 | `episodes_file` | — | curated episode file: a key under `episodes` in `paths.yaml`, or a path |
 | `ground_truth_split` | — | split whose dense ground truth scores an `episodes_file` |
-| `ground_truth_file` | — | explicit dense ground-truth file instead |
+| `ground_truth_file` | — | explicit dense ground-truth file, or key under `episodes` in `paths.yaml` |
 | `languages`, `roles` | `[en-US, en-IN]`, `[guide]` | RxR instruction selection |
 
 **environment** — the Habitat service.
@@ -106,6 +106,8 @@ shards. `navgpt launch --gpus` overrides it ([multi-GPU runs](#multi-gpu-runs)).
 | Key | Default | Meaning |
 |---|---|---|
 | `url` | `http://127.0.0.1:9200` | service address |
+| `backend` | `habitat` | `habitat` for mesh scenes, `habitat_gs` for Gaussian Splatting scenes |
+| `scene_dataset_config` | — | Habitat scene dataset JSON path, or a key under `data` in `paths.yaml`; see [Habitat-GS](HABITAT_GS.md) |
 | `max_steps` | `500` | episode step limit, shared with the runner |
 | `forward_view_px` | `512` | forward camera image size |
 | `panorama_view_px` | `400` | size of each panorama view |
@@ -133,7 +135,7 @@ shards. `navgpt launch --gpus` overrides it ([multi-GPU runs](#multi-gpu-runs)).
 | `tools` | all eight | the tools the Planner can call ([tool sets](#planner-tools)) |
 | `max_turns` | `200` | Planner responses per episode |
 | `episode_timeout_s` | `2400` | wall-clock limit per episode |
-| `max_budget_usd` | 5 (Claude) / null (Codex) | cost cap per episode; Codex reports no cost and needs null |
+| `max_budget_usd` | 5 (Claude) / null (Codex) | cost cap per episode; Codex estimates cost but needs null |
 
 **harness** — how the Planner sees and drives the robot.
 
@@ -251,9 +253,14 @@ The NavGPT-3 harness gives the Planner eight tools:
   returns realized motion status plus endpoint views.
 - `navigate_to_node(target)` performs a charged return to a visited node or a
   waypoint from the latest VLA rollout and returns updated views/map/status.
-- `annotate_node(name, caption, place=None, clause=None)` labels an existing
-  chronological graph node and records a semantic anchor; it does not create
-  topology.
+- `annotate_node(name, caption, place=None, clause=None)` records an observed
+  semantic landmark at the current pose. When `place` is omitted, simulation
+  creates a node or reuses one within 0.75 m; an explicit ID labels that node.
+  Automatic simulation nodes retain the start and walking-direction changes of
+  at least 45 degrees, measured over movements of at least 1 m and separated from
+  existing nodes by more than 2.5 m. Straight travel and turning in place add no
+  nodes. Simulation has no default node-count cap (`place_max_nodes: 0`); IDs stay
+  stable and return navigation includes the full walked tail between nodes.
 - `terminate_episode(where="here")` optionally returns to a node and then issues
   the irreversible STOP action. Only this Planner decision ends a normal episode.
 
@@ -319,8 +326,13 @@ Signing in is covered in the [README](../README.md#planner-sign-in).
   enforces `planner.max_budget_usd` per episode.
 - `runtime: codex` uses the pinned Codex Python SDK with your local Codex
   sign-in: a ChatGPT plan or an OpenAI API key.
-  Codex reports no cost, so `max_budget_usd` must be null; turn and time limits
-  still apply. The adapter disables every other configured MCP server and the
+  Codex records estimated `agent.cost_usd` using user-supplied USD rates per
+  million tokens: input $2.00, cached input $0.10, cache write $2.50, output $10.00.
+  `agent.usage.input_tokens` excludes cached reads. The current SDK does not
+  report cache writes, so those are excluded and listed as missing in
+  `agent.cost_estimate`; missing usage remains unknown. This estimate is not an
+  actual charge. `max_budget_usd` must remain null; turn and time limits still
+  apply. The adapter disables every other configured MCP server and the
   built-in shell, file, browser and search tools, and checks the registered tool
   inventory before the first prompt. Set `codex_bin` in `paths.yaml` when the
   model needs a newer Codex CLI than the one bundled with the SDK.
@@ -415,3 +427,168 @@ are derived from VLNCE-EVAL, built on EPIC Lab's
 [NaVid-VLN-CE](https://github.com/jzhzhang/NaVid-VLN-CE), and keep its MIT license in
 [navgpt/vla/LICENSE](../navgpt/vla/LICENSE). The NavGPT3 model and processor classes
 extend the Apache-2.0 Qwen3-VL implementation in Hugging Face Transformers.
+
+## Local and API planners
+
+For a local Qwen or another Chat Completions provider, see
+[OpenAI-compatible planners](OPENAI_COMPATIBLE_PLANNER.md). The scene58 example
+is `configs/experiments/vln/scene58_qwen.yaml`.
+
+## Scene16 / scene56 long navigation and patrol
+
+Each scene has four reviewed tasks. Scene16 uses Chinese instructions: indices
+0–1 are long routes and 2–3 are open patrol routes with distinct endpoints. Its
+bank landmark is China Merchants Bank (招商银行), verified in native GS renders.
+Scene56 retains long navigation at indices 0–1 and closed patrol circuits at
+indices 2–3. Configs are
+`configs/experiments/vln/scene16_{codex,qwen}.yaml` and
+`scene56_{codex,qwen}.yaml`. Environment ports are 9300 and 9400.
+The profiles share VLA port 8000: run only one evaluation at a time unless you
+deploy independent VLA instances. Each has a 3,000-action budget and four-hour
+episode timeout. The Qwen endpoint remains 8001.
+
+`data/tasks/sceneXX_long_patrol_index.csv` lists English/Chinese instructions,
+start/goal coordinates, starting XYZW quaternion, route length and GT point
+count. The matching `_spec.json`, `_episodes.json`, `_gt.json` and
+`_validation.json` are reproducible authoring, runtime, reference and validation
+artifacts. Dense references have at most 0.1 m spacing. Review sheets and route
+overviews are under `outputs/sceneXX_long_patrol_tasks/`.
+
+To edit an instruction, change the episode's `instruction.instruction_text`
+(the text actually sent to the planner/VLA), its `language`, and the matching
+task's `instruction`/`language` in `_spec.json` so regeneration preserves it.
+`instruction_zh` and `_index.csv` are review text and should be kept in sync.
+Scene56 index 2 (`scene56_patrol_001`) now runs in Chinese (`zh-CN`):
+“沿多面体建筑巡逻一圈，回到出发点。” Geometry, GT and scoring do not need regeneration
+for a wording-only change. Reload the environment episode set (the panel's
+`split` field, even with the same value), or restart the environment, before
+the next run; an existing service holds episode annotations in memory.
+
+```bash
+export CFG=configs/experiments/vln/scene16_qwen.yaml
+export NO_PROXY=127.0.0.1,localhost,::1
+export no_proxy="$NO_PROXY"
+# Start the matching environment if not already running:
+/home/ys/.conda/envs/habitat-gs/bin/python -m navgpt.environment --config "$CFG" --gpu 0
+# In a separate terminal, with the VLA already available on 8000:
+.envs/planner/bin/navgpt preflight --config "$CFG"
+.envs/planner/bin/navgpt run --config "$CFG" --episodes 0-3
+```
+
+To regenerate after changing reviewed anchors/instructions:
+
+```bash
+/home/ys/.conda/envs/habitat-gs/bin/python -m navgpt.environment.build_tasks \
+  --config configs/experiments/vln/scene16_codex.yaml \
+  --spec data/tasks/scene16_long_patrol_spec.json --prefix scene16_long_patrol \
+  --previews outputs/scene16_long_patrol_tasks --gpu 0
+```
+
+Use `scene56` in the corresponding paths for the other scene. GT validation
+checks navigability and scores the full reference; it does not claim a model
+has completed the task. Ordinary scene58 scoring remains unchanged.
+
+Private route annotations require ordered checkpoint visits, a minimum walked
+length, and STOP within 3 m of the goal. Scene16 open patrols use `route` scoring
+with forward checkpoint order; they finish at the named destination rather than
+the start. Instructions identify `1栋B座`, `1栋A座`, `HAIROLOGY／丝域养发`,
+`招商银行` and `Earth`/`Mars` lettering. Index 2 finishes at the bank ATM; index 3
+finishes outside `1栋B座`. High-resolution sign evidence is saved in
+`outputs/scene16_task_review/signs/evidence.json`. Closed patrols
+accept either circuit direction;
+nDTW uses the better forward/reverse reference. Route-task SPL uses reviewed
+full-route reference length instead of start-to-goal distance (zero for patrol).
+It is therefore not directly comparable to ordinary single-goal shortest-path
+SPL. Coordinates and checkpoints are not sent to the planner. The planner gets
+the instruction and a generic long-task briefing. An immediate STOP at a patrol
+start fails even though its endpoint distance is zero.
+
+Camera height is configured in the experiment's `environment.camera_height`,
+in metres (default 1.25). It changes camera elevation, not robot body geometry
+or the clearance already baked into an existing NavMesh. Restart the environment
+after changing it.
+
+## Episode timing
+
+New episodes share a unique `trace_id`; individual calls have `span_id` and
+`parent_id`. Local durations use `time.perf_counter()`. HTTP clients propagate
+opaque identifiers to VLA and environment services, including the simulator
+worker thread. No prompts, images, API keys or authorization headers are logged
+by the timing recorder. Restart existing environment/VLA processes to activate
+server instrumentation.
+
+Raw spans are under `outputs/timing/<pid>.jsonl` by default. Set
+`NAVGPT_TIMING_DIR` consistently in planner and services to change this directory.
+Each episode automatically writes `<run>/timing/episode_N.json` and `.csv`;
+`summary.json` contains the trace id, report path, category summary, coverage and
+absolute Unix start/end timestamps. The JSON includes per-call spans for drilldown.
+
+Categories distinguish planner response waiting/request round trips, MCP tools,
+VLA queue/preprocessing/model/action conversion, environment queue/action/render/
+map operations, image preparation/encoding/decoding and HTTP round trips. VLA
+model spans include wall time plus CUDA-event elapsed milliseconds when CUDA is
+active. The device interval is GPU-stream elapsed time, not a sum of kernel times.
+
+`total_s` is inclusive and nested categories overlap. `self_s` subtracts the
+union of direct child intervals on the same host; it is not a sum over nested
+inclusive categories. Client HTTP minus matched server duration is reported as
+`communication_and_client_residual_s`, including serialization, client overhead
+and communication; it is not pure network latency. Cross-host one-way latency is
+not inferred. `coverage` flags missing service/request measurements explicitly.
+
+The native Codex SDK hides its internal model HTTP calls: `planner.response_wait`
+includes model/queue/network/SDK time and records the first visible event and
+stream delta when exposed by the SDK, not server-side first-token compute time.
+The nonstreaming OpenAI-compatible adapter records
+`planner.request` and first-response-header time; first-token latency is unavailable.
+Remote GPT pure inference cannot be derived from these client spans. Historical
+episodes cannot recover service spans they did not record.
+
+For a column-by-column CSV explanation and an actual bottleneck/failure review,
+see [Timing and scene56 Qwen ep0](TIMING_AND_SCENE56_EP0.md).
+
+## Custom scene configuration names
+
+Custom profiles use `<scene>_<codex|qwen>.yaml`. They were migrated by
+`scripts/rename_scene_configs.py --apply --wait`. Migration waits for all running
+scene56 planner commands to exit, backs up the original configs and paths.yaml
+under `outputs/config_migration/`, writes direct scene58 episode/GT paths in the
+experiment YAML, and updates documentation references. Historical output
+folders remain in place; future runs use the new explicit `name` values.
+`outputs/config_migration/status.json` records completion. Do not start a new
+scene56 run during migration. The existing scene16/scene56 episode and GT data
+files retain their `_long_patrol` names; only experiment profiles are renamed.
+
+`paths.yaml` holds shared machine paths and service interpreters. A custom
+experiment can override `environment.scene_root` with a path or a key under
+`data`, so a second asset directory does not require changing every scene's
+shared root. For independently registered GS/mesh assets,
+`environment.gaussian_transform` points to a G-to-H JSON similarity transform
+(`source: G`, `target: H`, finite 4x4 matrix, positive uniform scale and proper
+rotation). NavMesh, episode positions and scoring remain in the H frame. The
+current Habitat-GS renderer ignores visual-node transforms, so observations
+use the inverse camera pose during rendering and restore the navigation pose
+in a `finally` block. Original asset bytes are unchanged.
+
+For the registered Wanda Plaza assets and executable patrols, see [Wanda Plaza](WANDA_PLAZA.md).
+
+### Repeated map feedback
+
+Consecutive `observe_map` calls return a short JSON response with
+`map_unchanged: true` and `map_reference: observe_map:N` when pose, movement
+history, exact observed-cell count, map geometry and place descriptions are
+unchanged. The duplicate response contains no map image or repeated place list;
+the most recent full map remains available in the OpenAI-compatible planner's
+image batch. PNG view numbers and encoding differences do not count as new
+information. Even one newly observed cell causes a full response.
+
+Any intervening tool resets this suppression, so a fresh full map can follow
+movement, annotation or a panorama that replaced the model's latest images.
+Each episode starts a new MCP process. Older environment services that omit
+`seen_cells` continue returning full maps. The tool still refreshes observations
+and queries the environment to check for changes; this reduces planner context
+growth, not the environment's map-rendering cost. It does not add context-window
+compaction or force the model to move.
+
+The change takes effect on the next planner run; VLA/environment restarts are
+not required for the current services.
