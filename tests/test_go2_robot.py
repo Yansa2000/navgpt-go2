@@ -136,7 +136,7 @@ class RobotTests(unittest.TestCase):
                 self.c.execute(turn, forward, lateral_m=lateral)
         self.assertEqual(self.sdk.moves, [])
         self.sdk.no_progress = True
-        self.cfg['no_progress_timeout_s'] = .02
+        self.cfg['no_progress_command_count'] = 10
         out = self.c.execute(lateral_m=.2)
         self.assertEqual(out['status'], 'failed', out)
         self.assertIn('no lateral progress', out['reason'])
@@ -336,7 +336,7 @@ class RobotTests(unittest.TestCase):
         self.assertFalse(self.sdk.moves)
 
     def test_motion_stops_during_camera_dropout_and_resumes_after_a_new_frame(self):
-        self.cfg.update(action_timeout_s=1., no_progress_timeout_s=.04)
+        self.cfg.update(action_timeout_s=1., no_progress_command_count=10)
         robot = Robot(self.c, self.sensors)
         self.addCleanup(robot.close)
         robot.call('go2__begin_task', {'task_id': 'task'})
@@ -394,7 +394,7 @@ class RobotTests(unittest.TestCase):
 
     def test_stationary_feedback_stops_before_action_deadline(self):
         self.sdk.no_progress = True
-        self.cfg.update(action_timeout_s=1., no_progress_timeout_s=.04, confirm_motion_stop=False)
+        self.cfg.update(action_timeout_s=1., no_progress_command_count=10, confirm_motion_stop=False)
         out = self.c.execute(0, .3)
         self.assertEqual(out['status'], 'failed')
         self.assertIn('no forward progress', out['reason'])
@@ -416,7 +416,7 @@ class RobotTests(unittest.TestCase):
         self.assertTrue(out['stop_confirmed'])
 
     def test_forward_progress_does_not_reset_when_pose_rocks_back_and_forth(self):
-        self.cfg.update(action_timeout_s=1., no_progress_timeout_s=.05, progress_epsilon=.04)
+        self.cfg.update(action_timeout_s=1., no_progress_command_count=10, progress_epsilon=.04)
         self.sdk.no_progress = True
         move = self.sdk.move
 
@@ -454,7 +454,7 @@ class RobotTests(unittest.TestCase):
 
     def test_ssh_motion_waits_at_stop_until_fresh_pose_and_keeps_task(self):
         self.cfg.update(transport='ssh', odometry_source='sdk',
-                        action_timeout_s=1., no_progress_timeout_s=.04)
+                        action_timeout_s=1., no_progress_command_count=10)
         self.c = Controller(self.sdk, self.sensors, self.cfg)
         robot = Robot(self.c, self.sensors)
         self.addCleanup(robot.close)
@@ -514,14 +514,105 @@ class RobotTests(unittest.TestCase):
         self.c.execute(0, 1)
         self.assertEqual(sends_after_stop, len(self.sdk.moves))
 
-    def test_second_motion_does_not_queue(self):
-        with self.c.lease:
-            out = self.c.execute(0, 1)
-        self.assertIn('another motion', out['reason'])
-        self.assertFalse(self.sdk.moves)
+    def test_relative_request_preempts_and_confirms_stop_before_replacement(self):
+        self.cfg['confirm_motion_stop'] = False
+        started = threading.Event()
+        outcomes = []
+        events = []
+        original_move, original_stop = self.sdk.move, self.sdk.stop
+        def move(vx, yaw, **kw):
+            events.append(('move', threading.current_thread().name))
+            started.set()
+            return original_move(vx, yaw, **kw)
+        def stop():
+            events.append(('stop', threading.current_thread().name))
+            return original_stop()
+        with patch.object(self.sdk, 'move', side_effect=move), patch.object(self.sdk, 'stop', side_effect=stop):
+            worker = threading.Thread(name='old-motion', target=lambda: outcomes.append(self.c.execute(0, 100)))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(1))
+                replacement = self.c.execute(0, .3)
+            finally:
+                worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(outcomes[0]['status'], 'cancelled', outcomes)
+        self.assertIn('superseded', outcomes[0]['reason'])
+        self.assertEqual(replacement['status'], 'succeeded', replacement)
+        first_new = next(i for i, e in enumerate(events) if e == ('move', threading.current_thread().name))
+        self.assertIn(('stop', 'old-motion'), events[:first_new])
+        self.assertIn(('stop', threading.current_thread().name), events[:first_new])
+        self.assertNotIn(('move', 'old-motion'), events[first_new:])
+        self.assertFalse(self.c.cancelled.is_set())
+        self.assertFalse(self.c.locked)
+
+    def test_replacement_never_moves_after_unconfirmed_stop(self):
+        started = threading.Event()
+        outcomes = []
+        original = self.sdk.move
+        callers = []
+        def move(*args, **kwargs):
+            callers.append(threading.current_thread().name)
+            started.set()
+            return original(*args, **kwargs)
+        with patch.object(self.sdk, 'move', side_effect=move):
+            worker = threading.Thread(target=lambda: outcomes.append(self.c.execute(0, 100)))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(1))
+                self.sdk.stop_code = 2
+                replacement = self.c.execute(0, .3)
+            finally:
+                worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(replacement['status'], 'failed', replacement)
+        self.assertFalse(replacement['stop_confirmed'])
+        self.assertTrue(self.c.locked)
+        self.assertNotIn(threading.current_thread().name, callers)
+
+    def test_latest_relative_request_supersedes_pending_replacement(self):
+        started, stopping, release = threading.Event(), threading.Event(), threading.Event()
+        outcomes, callers = {}, []
+        original_move, original_stop = self.sdk.move, self.sdk.stop
+        def move(*args, **kwargs):
+            callers.append(threading.current_thread().name)
+            started.set()
+            return original_move(*args, **kwargs)
+        def stop():
+            if threading.current_thread().name == 'old' and started.is_set():
+                stopping.set()
+                release.wait(1)
+            return original_stop()
+        def run(name, distance):
+            outcomes[name] = self.c.execute(0, distance)
+        old = threading.Thread(name='old', target=run, args=('old', 100))
+        pending = threading.Thread(name='pending', target=run, args=('pending', .3))
+        latest = threading.Thread(name='latest', target=run, args=('latest', .4))
+        with patch.object(self.sdk, 'move', side_effect=move), patch.object(self.sdk, 'stop', side_effect=stop):
+            old.start()
+            try:
+                self.assertTrue(started.wait(1))
+                pending.start()
+                self.assertTrue(stopping.wait(1))
+                latest.start()
+                deadline = time.monotonic() + 1
+                while self.c.relative_revision < 3 and time.monotonic() < deadline:
+                    time.sleep(.001)
+                self.assertEqual(self.c.relative_revision, 3)
+            finally:
+                release.set()
+                for worker in (old, pending, latest):
+                    if worker.ident is not None:
+                        worker.join(1)
+        self.assertTrue(all(not worker.is_alive() for worker in (old, pending, latest)))
+        self.assertEqual(outcomes['old']['status'], 'cancelled', outcomes)
+        self.assertEqual(outcomes['pending']['status'], 'cancelled', outcomes)
+        self.assertEqual(outcomes['latest']['status'], 'succeeded', outcomes)
+        self.assertNotIn('pending', callers)
+        self.assertIn('latest', callers)
 
     def test_action_deadline_is_distinct_from_no_progress(self):
-        self.cfg.update(action_timeout_s=.1, no_progress_timeout_s=1.)
+        self.cfg.update(action_timeout_s=.1, no_progress_command_count=10000)
         self.sdk.no_progress = True
         out = self.c.execute(0, 1)
         self.assertEqual(out['reason'], 'action timeout')
@@ -560,82 +651,29 @@ class RobotTests(unittest.TestCase):
                     with urlopen(request, timeout=2) as response:
                         return json.load(response)['outputs']
                 self.assertTrue(call('begin_task')['accepted'])
-                initial = call('observe_forward')
+                initial = call('planner_observation')
                 self.assertIn('rgb', initial)
                 self.assertEqual(call('observe_node', place=initial['node_id'])['rgb'], initial['rgb'])
                 self.assertEqual(len(call('observe_node')['places']), 1)
-                self.assertEqual(call('navigate_primitive', actions=[2, 3])['status'], 'succeeded')
                 out = call('navigate_relative', turn_deg=0, distance_m=.2)
                 self.assertEqual(out['status'], 'succeeded', out)
                 self.assertIn('rgb', out['observation'])
                 self.assertTrue(out['trajectory'])
-                self.assertEqual(len(call('scan_surroundings')['frames']), 4)
+                self.assertEqual(len(call('scan_surroundings', turn_deg=60)['frames']), 2)
                 self.assertTrue(call('terminate_episode')['ended'])
             finally:
                 server.shutdown()
                 worker.join(timeout=2)
 
-    def test_primitive_sequence_uses_configured_dimensions_and_stops_at_stop(self):
-        self.cfg.update(primitive_step_m=.2, primitive_turn_deg=30.)
-        out = self.c.execute(actions=[1, 2, 3, 0, 1])
-        self.assertEqual(out['status'], 'succeeded', out)
-        self.assertEqual(out['actions_executed'], [1, 2, 3, 0])
-        self.assertTrue(out['ended'])
-        self.assertTrue(out['stop_confirmed'])
-        self.assertAlmostEqual(self.sensors.pose.x, .2, delta=.035)
-        self.assertAlmostEqual(self.sensors.pose.yaw, 0, delta=.04)
-        self.assertTrue(any(y > 0 for _, y in self.sdk.moves))
-        self.assertTrue(any(y < 0 for _, y in self.sdk.moves))
-
-    def test_primitive_stop_bypasses_motion_lease_without_camera_or_pose(self):
-        self.sensors.frame = self.sensors.pose = None
-        with self.c.lease:
-            out = self.c.execute(actions=[0, 1])
-        self.assertEqual(out['actions_executed'], [0])
-        self.assertTrue(out['ended'])
-        self.assertFalse(self.sdk.moves)
-
-    def test_primitive_stop_does_not_end_on_unconfirmed_stop(self):
-        self.sdk.stop_code = 2
-        out = self.c.execute(actions=[0])
-        self.assertFalse(out['ended'])
-        self.assertFalse(out['stop_confirmed'])
-        self.assertEqual(out['status'], 'failed')
-
-    def test_invalid_primitive_batch_is_rejected_before_any_motion(self):
-        for actions in ([], [1, 9], [1, True], ['1'], [1] * 65, 1):
-            with self.subTest(actions=actions), self.assertRaises(ValueError):
-                self.c.execute(actions=actions)
-        self.assertFalse(self.sdk.moves)
-        self.assertEqual(self.sdk.stops, 0)
-
-    def test_primitive_ignores_geometric_obstacle_depth(self):
-        self.sensors.frame = frame(.4)
-        out = self.c.execute(actions=[1])
-        self.assertEqual(out['status'], 'succeeded', out)
-        self.assertEqual(out['actions_executed'], [1])
-        self.assertTrue(self.sdk.moves)
-        self.assertTrue(out['stop_confirmed'])
-
-    def test_primitive_batch_has_one_motion_lease_and_one_action_deadline(self):
-        checks = []
-        original_segment = self.c.segment
-        def segment(turn, distance, deadline=None):
-            checks.append((self.c.lease.locked(), deadline))
-            return original_segment(turn, distance, deadline=deadline)
-        with patch.object(self.c, 'segment', side_effect=segment):
-            out = self.c.execute(actions=[2, 3])
-        self.assertEqual(out['status'], 'succeeded', out)
-        self.assertEqual(len(checks), 2)
-        self.assertTrue(all(locked for locked, _ in checks))
-        self.assertEqual(checks[0][1], checks[1][1])
-
     def test_observe_node_preserves_evidence_and_never_reads_live_sensors(self):
+        with self.sensors.lock:
+            self.sensors.history.append(self.sensors.pose)
+            self.sensors.frame = replace(self.sensors.frame, sampled_monotonic=self.sensors.pose.received)
         robot = Robot(self.c, self.sensors)
         self.addCleanup(robot.close)
         robot.call('go2__begin_task', {'task_id': 'task'})
-        first = robot.call('go2__observe_forward', {'task_id': 'task'})
-        second = robot.call('go2__observe_forward', {'task_id': 'task'})
+        first = robot.call('go2__planner_observation', {'task_id': 'task'})
+        second = robot.call('go2__planner_observation', {'task_id': 'task'})
         self.assertEqual((first['node_id'], second['node_id']), (0, 0))
         before = (len(self.sdk.moves), self.sdk.stops)
         self.sensors.frame = self.sensors.pose = None
@@ -648,7 +686,7 @@ class RobotTests(unittest.TestCase):
         for key in ('rgb', 'sampled_ms', 'time_domain', 'received_monotonic', 'pose_context'):
             self.assertEqual(out[key], first[key])
         self.assertEqual(before, (len(self.sdk.moves), self.sdk.stops))
-        self.assertEqual(len(robot.evidence), 2)
+        self.assertEqual(len(robot.evidence), len({first['observation_id'], second['observation_id']}))
         with self.assertRaises(ValueError):
             robot.observe_node(99)
         with self.assertRaises(ValueError):
@@ -661,14 +699,23 @@ class RobotTests(unittest.TestCase):
         self.assertIn('heartbeat', out['reason'])
         self.assertFalse(self.sdk.moves)
 
-    def test_scan_captures_four_headings_and_returns_to_entry(self):
-        out = self.c.execute(scan=True, capture=lambda **_: {'yaw': self.sensors.pose.yaw})
-        self.assertEqual(out['status'], 'succeeded', out)
-        headings = [f['yaw'] for f in out['frames']]
-        self.assertEqual(len(headings), 4)
-        for actual, expected in zip(headings, (0, math.pi/2, math.pi, -math.pi/2)):
-            self.assertAlmostEqual(angle(actual - expected), 0, delta=.04)
-        self.assertAlmostEqual(self.sensors.pose.yaw, 0, delta=.04)
+    def test_scan_stops_at_planner_selected_heading_without_return(self):
+        for turn in (60, -90, 270):
+            start = self.sensors.pose.yaw
+            with self.subTest(turn=turn), patch.object(self.c, 'segment', wraps=self.c.segment) as segment:
+                out = self.c.execute(turn_deg=turn, scan=True, capture=lambda **_: {'yaw': self.sensors.pose.yaw})
+                self.assertEqual(out['status'], 'succeeded', out)
+                self.assertEqual(len(out['frames']), 2)
+                self.assertAlmostEqual(angle(out['frames'][0]['yaw'] - start), 0, delta=.04)
+                self.assertAlmostEqual(angle(self.sensors.pose.yaw - start - math.radians(turn)), 0, delta=.04)
+                self.assertAlmostEqual(out['actual_turn_deg'], turn, delta=3)
+                self.assertEqual(segment.call_count, 1)
+
+    def test_scan_rejects_missing_zero_or_invalid_angular_limits(self):
+        for turn in (0, 361, float('nan'), True):
+            with self.subTest(turn=turn), self.assertRaises(ValueError):
+                self.c.execute(turn_deg=turn, scan=True, capture=lambda **_: {})
+        self.assertFalse(self.sdk.moves)
 
     def test_cancelled_scan_keeps_frames_without_restoring_heading(self):
         captures = []
@@ -677,14 +724,14 @@ class RobotTests(unittest.TestCase):
             if len(captures) == 2:
                 self.c.cancelled.set()
             return captures[-1]
-        out = self.c.execute(scan=True, capture=capture)
+        out = self.c.execute(turn_deg=90, scan=True, capture=capture)
         self.assertEqual(out['status'], 'cancelled')
         self.assertEqual(len(out['frames']), 2)
         self.assertAlmostEqual(self.sensors.pose.yaw, math.pi/2, delta=.04)
 
     def test_scan_requires_rotation_clearance(self):
         self.cfg['rotation_clearance_confirmed'] = False
-        out = self.c.execute(scan=True, capture=lambda **_: {})
+        out = self.c.execute(turn_deg=90, scan=True, capture=lambda **_: {})
         self.assertIn('clearance', out['reason'])
         self.assertFalse(self.sdk.moves)
 
@@ -729,13 +776,14 @@ class RobotTests(unittest.TestCase):
         robot = Robot(self.c, self.sensors)
         self.addCleanup(robot.close)
         robot.call('go2__begin_task', {'task_id': 'task'})
-        out = robot.call('go2__observe_forward', {'task_id': 'task'})
+        out = robot.call('go2__planner_observation', {'task_id': 'task'})
         self.assertIn('rgb', out)
         with Image.open(BytesIO(base64.b64decode(out['rgb']))) as rgb:
             self.assertEqual(rgb.size, (16, 12))
         self.assertNotIn('depth_png', out)
         self.assertNotIn('depth_legend', out)
-        self.assertIsNotNone(out['paired_pose'])
+        self.assertTrue(out['pose_context_fresh'])
+        self.assertIsNotNone(out['pose'])
         self.assertFalse(robot.health()['slam'])
         self.assertEqual(self.sdk.stops, 0)
         self.assertFalse(self.sdk.moves)
@@ -793,16 +841,44 @@ class RobotTests(unittest.TestCase):
         self.assertTrue(robot.call('go2__terminate_episode', {'task_id': 'task'})['ended'])
         self.assertTrue(robot.call('go2__terminate_episode', {'task_id': 'task'})['stop_confirmed'])
 
-    def test_stop_review_preserves_the_option_to_continue_and_records_planner_verdict(self):
+    def test_automatic_image_reuses_fresh_cache_without_motion_or_next_frame_wait(self):
+        robot = Robot(self.c, self.sensors)
+        self.addCleanup(robot.close)
+        robot.call('go2__begin_task', {'task_id': 'task'})
+        self.sdk.close()  # No future frames: a cached fresh frame must suffice.
+        with self.c.lease, patch.object(self.c, 'stop', side_effect=AssertionError('camera must not stop')):
+            first = robot.call('go2__planner_observation', {'task_id': 'task'})
+            second = robot.call('go2__planner_observation', {'task_id': 'task'})
+        self.assertEqual(first['sampled_ms'], second['sampled_ms'])
+        self.assertTrue(first['motion_active'])
+        self.assertTrue(first['at_start'])
+        self.assertNotIn('places', first)
+        self.assertEqual(self.sdk.moves, [])
+        self.assertEqual(self.sdk.stops, 0)
+        with self.sensors.lock:
+            stale = time.monotonic() - 100
+            self.sensors.frame = replace(self.sensors.frame, received=stale, sampled_monotonic=stale)
+        with patch.object(self.c.cancelled, 'wait', side_effect=AssertionError('do not wait for a new frame')):
+            feedback = robot.call('go2__planner_observation', {'task_id': 'task'})
+            self.assertFalse(feedback['observation_available'])
+            self.assertIn('stale', feedback['observation_error'])
+            self.assertNotIn('rgb', feedback)
+        with self.assertRaisesRegex(ValueError, 'unsupported'):
+            robot.call('go2__observe_forward', {'task_id': 'task'})
+
+    def test_driver_stop_is_separate_from_camera_and_preserves_the_task(self):
         robot = Robot(self.c, self.sensors)
         self.addCleanup(robot.close)
         task_inputs = dict(task_id='task')
         robot.call('go2__begin_task', task_inputs)
-        evidence = robot.call('go2__observe_forward', dict(task_inputs, confirm_stop=True))
+        self.assertTrue(robot.call('go2__confirm_stop', task_inputs)['stop_confirmed'])
+        stops = self.sdk.stops
+        evidence = robot.call('go2__planner_observation', task_inputs)
+        self.assertEqual(self.sdk.stops, stops)
         self.assertTrue(self.c.last_stop['stop_confirmed'])
         self.assertTrue(evidence['rgb'])
         self.assertEqual(evidence['pose']['frame_id'], 'odom')
-        self.assertEqual(evidence['trajectory'], [[0, 0]])
+        self.assertTrue(evidence['at_start'])
         self.assertFalse(self.c.ended)
         self.assertFalse(self.c.cancelled.is_set())
         move = robot.call('go2__navigate_relative', dict(task_inputs, turn_deg=0, distance_m=.2))
@@ -887,7 +963,7 @@ class RobotTests(unittest.TestCase):
         narrow = replace(sample, intrinsics=dict(sample.intrinsics, fy=60.))
         self.assertEqual(forward_clearance(narrow, dimensions, clearance, .4)['status'], 'unknown')
 
-    def test_configured_forward_clearance_gates_motion_and_observation(self):
+    def test_configured_forward_clearance_gates_execution_without_planner_query(self):
         self.cfg.update(forward_clearance=dict(floor_z_m=0., margin_m=.03, min_depth_m=.2),
                         odometry_max_speed_mps=2., odometry_max_yaw_rps=4.)
         validate_config(self.cfg)
@@ -903,8 +979,6 @@ class RobotTests(unittest.TestCase):
                     self.sensors.frame = replace(sample, camera_to_body=transform,
                         intrinsics=dict(fx=25., fy=25., cx=32., cy=24.),
                         depth=np.full((48, 64), depth))
-                observed = robot.call('go2__observe_forward', dict(task_id='task', clearance_distance_m=.2))
-                self.assertEqual(observed['forward_clearance']['status'], expected)
                 outcome = self.c.execute(0, .2)
                 self.assertTrue(outcome['stop_confirmed'], outcome)
                 if expected == 'clear':

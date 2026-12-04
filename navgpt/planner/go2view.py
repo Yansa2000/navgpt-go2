@@ -185,6 +185,18 @@ def legacy_keyframes(directory, calls):
     return keyframes
 
 
+def attach_keyframes(directory, state, calls):
+    places = state.get('places') or []
+    legacy = legacy_keyframes(directory, calls) if any(
+        'observation_id' not in place and place.get('has_image') is not False for place in places) else {}
+    for place in places:
+        observation_id = place.get('observation_id')
+        filename = (f'keyframe_{observation_id}.png' if type(observation_id) is int else
+                    legacy.get(place.get('id')) if place.get('has_image') is not False else None)
+        if image_path(directory, filename):
+            place['keyframe'] = filename
+
+
 def load_data(directory):
     calls, by_id, notes, state = [], {}, [], {}
     for row in read_rows(directory / 'task.jsonl'):
@@ -223,17 +235,16 @@ def load_data(directory):
                     if call['status'] == '执行中':
                         call['status'] = '已中断'
     state.update(read_json(directory / 'monitor.json'))
-    places = state.get('places') or []
-    legacy = legacy_keyframes(directory, calls) if any(
-        'observation_id' not in place and place.get('has_image') is not False for place in places) else {}
-    for place in places:
-        observation_id = place.get('observation_id')
-        if type(observation_id) is int:
-            filename = f'keyframe_{observation_id}.png'
-        else:
-            filename = legacy.get(place.get('id')) if place.get('has_image') is not False else None
-        if image_path(directory, filename):
-            place['keyframe'] = filename
+    attach_keyframes(directory, state, calls)
+    history = []
+    for path in (directory / 'maps').glob('*.json'):
+        snapshot = read_json(path)
+        if (not snapshot.get('task_id') or not isinstance(snapshot.get('state'), dict)
+                or snapshot['task_id'] == state.get('task_id')):
+            continue
+        attach_keyframes(directory, snapshot['state'], [])
+        history.append(snapshot)
+    history.sort(key=lambda item: (item.get('instruction_round', 0), item['state'].get('recorded_at', 0)))
     result = read_json(directory / 'result.json')
     if result or state.get('takeover_reason'):
         for call in calls:
@@ -257,7 +268,7 @@ def load_data(directory):
     camera = camera_path(directory)
     frame_version = str(camera.stat().st_mtime_ns) if camera else None
     from navgpt.robot.evaluation import evaluations
-    return dict(meta=meta, calls=calls, notes=notes, state=state, result=result, evaluations=evaluations(directory),
+    return dict(meta=meta, calls=calls, notes=notes, state=state, history=history, result=result, evaluations=evaluations(directory),
                 accepting_instruction=accepting,
                 interruptible=interruptible, interrupt_pending=interrupt_pending,
                 finished=bool(result), monitor_error=read_json(directory / 'monitor_error.json').get('error'),
@@ -285,6 +296,8 @@ def body(run, task):
             '<p id="gerror" role="alert"></p><div class="ggrid">'
             '<div class="gstack">'
             '<section class="gpanel"><h3>已访问节点地点图</h3><p class="gmuted">odom 坐标 · x 启动时朝前，y 启动时朝左 · 单位：米</p>'
+            '<label for="gmap-history">查看轨迹与关键帧 </label><select id="gmap-history" aria-label="选择当前或历史任务"></select>'
+            '<p id="gmap-instruction" class="gmuted"></p>'
             '<svg id="gmap" viewBox="0 0 660 460" role="group" aria-label="已走路径和地点节点"></svg>'
             '<p class="glegend">蓝色：起点　橙色：地点节点　红色：当前位置　折线：已走路径</p>'
             '<div id="gnodes"></div><div id="gnode">点击节点查看详情和关键帧</div>'
@@ -367,11 +380,13 @@ let paused=false, data=null, selected=null, nodeId=null, version=null;
 let instructionRound=null, submitting=false, submittedRound=null, chatCount=0, displayedFrame=null;
 let interruptRound=null,pendingMessageId=null,pendingMessageText=null,chatVersion=null;
 let evaluationVersion=null;const verifying=new Set();
+let mapId='',displayedMapTask=null;
+function mapState(){return (data?.history||[]).find(h=>h.task_id===mapId)?.state||data?.state||{}}
 function detail(call){$('gdetail').textContent=JSON.stringify({sequence:call.sequence,tool:call.name,input:call.input,status:call.status,duration_s:call.duration,result:call.result},null,2);}
 function selectNode(id){
  const changedNode=id!==nodeId;
  nodeId=id;
- const n=(data.state.places||[]).find(n=>n.id===id);
+ const n=(mapState().places||[]).find(n=>n.id===id);
  $('gnode').textContent=n?`地点 ${n.id} · ${n.name||'未命名'} · ${n.kind||'place'}\n${n.caption||''}\n位置 [${n.xy.map(v=>Number(v).toFixed(2)).join(', ')}]`:'点击节点查看详情和关键帧';
  const details=$('gkeyframe-details'), link=$('gkeyframe-link'), image=$('gkeyframe'), status=$('gkeyframe-status');
  const src=n?.keyframe?endpoint+'/keyframe/'+encodeURIComponent(n.keyframe):null;
@@ -474,6 +489,21 @@ function drawMap(s){
  if(pose){const [x,y]=P([pose.x,pose.y]);map.append(svg('path',{d:'M14,0 L-9,-7 L-5,0 L-9,7 Z',fill:'#ff6c67',transform:`translate(${x},${y}) rotate(${-pose.yaw*180/Math.PI})`}))}
  map.append(svg('text',{x:20,y:440},`网格 ${grid} m · 仅显示实际访问轨迹与节点`));
 }
+function renderMap(){
+ const history=data.history||[], select=$('gmap-history');
+ if(mapId&&!history.some(h=>h.task_id===mapId))mapId='';
+ select.replaceChildren();
+ const current=document.createElement('option');current.value='';current.textContent='当前任务';select.append(current);
+ for(const h of history){const option=document.createElement('option');option.value=h.task_id;option.textContent=`历史指令 ${h.instruction_round+1} · ${h.instruction||'已结束任务'}`;select.append(option)}
+ select.value=mapId;select.hidden=!history.length;
+ const historical=history.find(h=>h.task_id===mapId),s=mapState();
+ const identity=historical?.task_id||s.task_id||'';
+ if(identity!==displayedMapTask){nodeId=null;displayedFrame=null;displayedMapTask=identity}
+ $('gmap-instruction').textContent=historical?'历史地图快照：'+historical.instruction:'';
+ drawMap(s);
+ const nl=$('gnodes');nl.replaceChildren();for(const n of s.places||[]){const b=document.createElement('button');b.type='button';b.textContent=`${n.id} ${n.name||n.kind||'地点'}`;b.onclick=()=>selectNode(n.id);nl.append(b)}
+ selectNode(nodeId);
+}
 function render(d){
  data=d;const s=d.state||{},now=d.server_time,elapsed=s.recorded_at?Math.max(0,now-s.recorded_at):null;
  const stale=elapsed===null||elapsed>4||!!d.monitor_error;
@@ -508,8 +538,7 @@ function render(d){
  if(!d.calls.length)list.textContent='等待工具调用';
  for(const c of [...d.calls].reverse()){const b=document.createElement('button');b.type='button';b.setAttribute('aria-pressed',String(c.id===(selected||(d.calls[d.calls.length-1]||{}).id)));const title=document.createElement('span');title.textContent=`#${c.sequence} ${c.name}`;const sub=document.createElement('small');sub.textContent=`${c.t.toFixed(1)} s · ${c.status}${c.duration!=null?' · '+c.duration+' s':''}`;b.append(title,sub);b.onclick=()=>{selected=c.id;detail(c);for(const x of list.children)x.setAttribute('aria-pressed',String(x===b))};list.append(b)}list.scrollTop=scroll;
  const call=d.calls.find(c=>c.id===selected)||d.calls[d.calls.length-1];if(call)detail(call);
- renderChat(d);renderEvaluations(d);drawMap(s);
- const nl=$('gnodes');nl.replaceChildren();for(const n of s.places||[]){const b=document.createElement('button');b.type='button';b.textContent=`${n.id} ${n.name||n.kind||'地点'}`;b.onclick=()=>selectNode(n.id);nl.append(b)}if(nodeId!==null)selectNode(nodeId);
+ renderChat(d);renderEvaluations(d);renderMap();
  if(d.camera_version&&version!==d.camera_version){version=d.camera_version;$('gcamera').src=endpoint+'/camera?v='+encodeURIComponent(version)}
  $('gcamera').hidden=!d.camera_version;$('gempty').hidden=!!d.camera_version;
  if(!d.camera_version)$('gempty').textContent=d.meta.save_frames===false?'此任务未开启画面记录':d.finished?'没有已保存的画面':'等待相机画面';
@@ -518,6 +547,7 @@ function render(d){
  $('gpose').textContent=s.pose?`x ${s.pose.x.toFixed(2)} m   y ${s.pose.y.toFixed(2)} m\n朝向 ${(s.pose.yaw*180/Math.PI).toFixed(1)}° · ${s.motion_active?'工具执行中':'静止 / 空闲'}\n${(s.places||[]).length} 个地点 · ${s.navigation_valid?'地点导航有效':'地点导航不可用'}`:'等待位姿';
 }
 $('gpause').onclick=()=>{paused=!paused;$('gpause').textContent=paused?'恢复刷新':'暂停刷新';$('gstatus').textContent=paused?'刷新已暂停':'正在恢复'};
+$('gmap-history').onchange=event=>{mapId=event.currentTarget.value;nodeId=null;displayedFrame=null;renderMap()};
 $('gcamera-size').oninput=event=>{
  const slider=event.currentTarget, size=slider.value+'%';
  $('gcamera-preview').style.setProperty('--camera-size',size);

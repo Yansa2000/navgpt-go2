@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import hashlib
 import time
 
 from navgpt.planner.tools.frame_store import save_frame
@@ -30,6 +31,8 @@ class TurnCapture:
 
 def archive_keyframes(cfg, root, task_id, places):
     for place in places:
+        if place.get('kind') not in ('start', 'turn') and not place.get('name'):
+            continue
         observation_id = place.get('observation_id')
         if type(observation_id) is not int or observation_id < 0:
             continue
@@ -46,6 +49,28 @@ def archive_keyframes(cfg, root, task_id, places):
                 save_frame(target, reply.content)
         except (requests.RequestException, OSError):
             continue
+
+
+def archive_map(cfg, root, state):
+    folder = root / 'maps'
+    folder.mkdir(exist_ok=True)
+    identity = hashlib.sha256(state['task_id'].encode()).hexdigest()
+    path = folder / f'{identity}.json'
+    try:
+        previous = json.loads(path.read_text())
+    except (OSError, ValueError):
+        previous = {}
+    try:
+        meta = json.loads((root / 'task.json').read_text())
+    except (OSError, ValueError):
+        meta = {}
+    snapshot = dict(task_id=state['task_id'],
+                    instruction=getattr(cfg, 'robot_instruction', ''),
+                    instruction_round=previous.get('instruction_round', meta.get('instruction_round', 0)),
+                    state={key: state[key] for key in (
+                        'task_id', 'places', 'trajectory', 'pose', 'frame_id', 'recorded_at',
+                        'navigation_valid', 'place_error') if key in state})
+    atomic_write(path, json.dumps(snapshot).encode())
 
 
 async def record_once(cfg, root, task_id, capture=None):
@@ -75,8 +100,8 @@ async def record_once(cfg, root, task_id, capture=None):
             state['camera_file'] = 'camera.jpg'
         state['recorded_at'] = time.time()
         atomic_write(root / 'monitor.json', json.dumps(state).encode())
-        if cfg.live:
-            await asyncio.to_thread(archive_keyframes, cfg, root, task_id, state.get('places', []))
+        await asyncio.to_thread(archive_keyframes, cfg, root, task_id, state.get('places', []))
+        await asyncio.to_thread(archive_map, cfg, root, state)
         last_move = state.get('last_move') or {}
         if ('turn_diagnostics_status' in state and
                 ('turn_diagnostics' in last_move or state.get('sensor_error') or

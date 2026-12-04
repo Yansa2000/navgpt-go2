@@ -34,7 +34,8 @@ class Go2PlannerTests(unittest.TestCase):
                 go2 = go2_briefing(instruction, vla_enabled=use_vla)
                 self.assertTrue(go2.startswith('You are controlling a physical Go2 quadruped indoors or on campus grounds.'))
                 self.assertEqual(set(re.findall(r'`([a-z_]+)(?:\([^\n]*?\))?`', go2)), set(tool_names(use_vla)))
-                self.assertIn('Start with `observe_forward()`', go2)
+                self.assertNotIn('observe_forward', go2)
+                self.assertIn('arrive automatically at startup', go2)
                 self.assertIn('only when available views leave the next route unclear', go2)
                 self.assertNotIn('rotation clearance', go2)
                 self.assertIn('`navigate_relative(turn_deg, distance_m, lateral_m=0)`', go2)
@@ -46,7 +47,7 @@ class Go2PlannerTests(unittest.TestCase):
                 self.assertNotIn('depth bands', go2)
                 self.assertIn('Decide whether to continue or end from the available evidence.', go2)
                 self.assertIn('stop_confirmed=null is normal between moves', go2)
-                self.assertIn('`observe_forward(confirm_stop=true)` once', go2)
+                self.assertIn('execution layer confirms a stop', go2)
                 self.assertNotIn('Retry the same subgoal', go2)
                 self.assertNotIn('end the task with success=false', go2)
                 self.assertIn('One lap requires a completed circuit.', go2)
@@ -65,6 +66,10 @@ class Go2PlannerTests(unittest.TestCase):
 
     def test_settings_need_no_simulation_dataset_or_vla(self):
         cfg = self.cfg()
+        self.assertEqual(cfg.context_budget_tokens, 24000)
+        self.assertEqual(cfg.codex_auto_compact_tokens, 96000)
+        self.assertEqual(cfg.go2_observation_min_interval_s, 3.0)
+        self.assertEqual(cfg.go2_planner_history_images, 4)
         self.assertEqual(cfg.platform, 'go2')
         self.assertEqual(cfg.verb_prefix, 'go2')
         self.assertEqual(cfg.condition, 'go2_vla')
@@ -718,7 +723,7 @@ class Go2ToolConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                                           stop_command_sent=True, stop_confirmed=None, actual_distance_m=.11,
                                           moves=[{'turn_diagnostics': {'feedback_age_s': .02}}],
                                           trajectory=trace, observation=sample),
-            'go2__observe_forward': dict(rgb=rgb, pose=pose, trajectory=[[0, 0], [1, 0]]),
+            'go2__planner_observation': dict(rgb=rgb, pose=pose, historical=False),
             'go2__terminate_episode': dict(ended=True, stop_confirmed=True, success=False),
         }
 
@@ -730,11 +735,11 @@ class Go2ToolConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(asyncio, 'to_thread', new_callable=AsyncMock,
                           side_effect=lambda function, *args: function(*args)), \
                 patch.dict('os.environ', NAVGPT_INSTRUCTION='巡逻一圈'):
-            scan, *images = await tools['scan_surroundings']()
+            scan, *images = await tools['scan_surroundings'](turn_deg=75)
             scan = json.loads(scan)
             self.assertNotIn('moves', scan)
             self.assertNotIn('trajectory', scan)
-            self.assertEqual(len(images), 8)
+            self.assertEqual(len(images), 9)
             for index, metadata in enumerate(scan['frames'], 1):
                 self.assertEqual(metadata['pose'], dict(x=0, y=0, yaw=0, frame_id='odom'))
                 self.assertEqual(metadata['view_index'], index)
@@ -743,17 +748,12 @@ class Go2ToolConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(images[(index - 1) * 2], metadata['label'])
                 self.assertEqual(images[(index - 1) * 2 + 1].to_image_content().mimeType, 'image/jpeg')
 
-            route, = await tools['navigate_to_node'](0)
+            route, image = await tools['navigate_to_node'](0)
             route = json.loads(route)
             self.assertTrue(route['arrived'])
             self.assertNotIn('moves', route)
             self.assertEqual(route['trajectory'], [[0, 0], [.1, 0], [.11, 0]])
 
-            review, image = await tools['observe_forward'](confirm_stop=True)
-            review = json.loads(review)
-            self.assertEqual(set(review), {'instruction', 'pose', 'trajectory'})
-            self.assertEqual(review['instruction'], '巡逻一圈')
-            self.assertEqual(image.to_image_content().mimeType, 'image/png')
             result, = await tools['terminate_episode'](success=False)
             self.assertFalse(json.loads(result)['success'])
 
@@ -765,21 +765,17 @@ class Go2ToolConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                                                    'stop_confirmed', 'actual_distance_m')},
                 'move_count': 1,
                 'trajectory': [[0, 0], [.1, 0], [.11, 0]],
-                'observation': {'paired_pose': pose, 'places': [{'id': 0}]},
+                'observation': {'pose': {key: pose[key] for key in ('x', 'y', 'yaw', 'frame_id')},
+                                'places': [{'id': 0}]},
             })
             self.assertEqual(image.to_image_content().mimeType, 'image/png')
             self.assertIn('turn_diagnostics', original['moves'][0])
             self.assertEqual(original['trajectory'], trace)
 
-            clearance = dict(status='unknown', reason='missing depth', distance_m=.5)
-            responses['go2__observe_forward'] = dict(rgb=rgb,
-                                                      forward_clearance=clearance)
-            observation, _ = await tools['observe_forward'](clearance_distance_m=.5)
-            self.assertEqual(json.loads(observation), {'forward_clearance': clearance})
-        self.assertEqual(calls[0][1].keys(), {'task_id'})
-        self.assertTrue(calls[2][1]['confirm_stop'])
-        self.assertFalse(calls[3][1]['success'])
-        self.assertEqual(calls[-1][1]['clearance_distance_m'], .5)
+        self.assertNotIn('observe_forward', tools)
+        self.assertEqual(calls[0][1], {'turn_deg': 75, 'task_id': None})
+        self.assertEqual(calls[1][0], 'go2__planner_observation')
+        self.assertFalse(next(inputs for name, inputs in calls if name == 'go2__terminate_episode')['success'])
 
     async def test_cancel_reaches_robot_while_motion_request_is_pending(self):
         import threading

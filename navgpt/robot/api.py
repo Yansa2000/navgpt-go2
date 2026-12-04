@@ -1,5 +1,6 @@
 """Single-task Go2 HTTP service; stop/cancel never wait behind a motion lease."""
 import base64
+from collections import OrderedDict
 from dataclasses import asdict
 from io import BytesIO
 import json
@@ -44,7 +45,13 @@ class Robot:
         self.navigation_failures = 0
         self.no_progress_baseline = controller.no_progress_count
         self.turn_capture_start = 0
-        self.evidence = []
+        self.evidence = OrderedDict()
+        self.pinned_evidence = {}
+        self.next_observation = 0
+        self.window_frames = controller.cfg.get("observation_window_frames", 16)
+        self.actions = OrderedDict()
+        self.action_lock = threading.Lock()
+        self.next_action = 0
         self.evidence_lock = threading.Lock()
         self.evidence_directory = tempfile.TemporaryDirectory(prefix='navgpt-go2-evidence-')
         self.diagnostics_dir = Path(diagnostics_dir or self.evidence_directory.name)
@@ -63,7 +70,7 @@ class Robot:
         c = self.controller
         while not self.quit.wait(c.cfg['period_s']):
             with c.takeover_lock:
-                failure = self.sensors.error or c.takeover_reason or getattr(c.sdk, 'control_fault', None)
+                failure = self.sensors.error or getattr(c.sdk, 'control_fault', None)
                 if self.places.active and failure:
                     self.places.invalidate(failure)
                 expired = (c.lease.locked() and
@@ -74,6 +81,8 @@ class Robot:
                     c.cancelled.set()
             if stop:
                 c.motion_stop(cancel=True)
+            if c.cancelled.is_set():
+                self.clear_recent_frames()
 
     def _build_monitor_map(self):
         while True:
@@ -124,8 +133,8 @@ class Robot:
             while True:
                 if c.cancelled.is_set() or c.locked or c.ended:
                     raise InterruptedError(c.takeover_reason or 'task cancelled')
-                now=time.monotonic()
                 state=c.sdk.snapshot()
+                now=time.monotonic()
                 sampled=state.get('sampled_monotonic',state['received']) if state else None
                 if not state or not 0<=now-sampled<=c.cfg['max_age_s'] or not sdk_status_ready(state, c.cfg):
                     raise RuntimeError('SDK feedback unavailable or stale')
@@ -151,19 +160,25 @@ class Robot:
             if c.cancelled.is_set() or c.locked or c.ended:
                 raise InterruptedError(c.takeover_reason or 'task cancelled')
             out=self.places.annotate(pose,**inputs)
+            # Capture a current paired reference while stationary, then pin it.
+            self.observe_forward(require_pose=True, deadline=deadline)
             # Prefer the most recent existing image at the actual naming pose.
             with self.evidence_lock:
-                matches=[i for i,e in enumerate(self.evidence) if
+                matches=[i for i,e in {**self.pinned_evidence, **self.evidence}.items() if
                          e['metadata'].get('paired_pose') and
                          e['metadata']['paired_pose']['frame_id']==pose.frame_id and
                          abs(e['metadata']['sampled_monotonic']-pose.received)<=c.cfg['max_age_s'] and
                          distance([e['metadata']['paired_pose']['x'],e['metadata']['paired_pose']['y']],out['anchor'])<=c.cfg['position_tolerance_m']]
-            self.places.set_label_frame(out['recorded_place'], matches[-1] if matches else None)
-            return dict(out,**self.places.page())
+            chosen = max(matches) if matches else None
+            self.places.set_label_frame(out['recorded_place'], chosen)
+            if chosen is not None:
+                with self.evidence_lock:
+                    self.pinned_evidence[chosen] = self.evidence.get(chosen) or self.pinned_evidence[chosen]
+            return dict(status=out['status'], recorded_place=out['recorded_place'], name=inputs['name'].strip()[:60])
         finally:
             c.lease.release()
 
-    def navigate_to_node(self, target):
+    def navigate_to_node(self, target, *, include_observation=True):
         start=len(self.places.snapshot()[0])-1
         def plan():
             self._sync_places()
@@ -173,9 +188,9 @@ class Robot:
         path=self.places.snapshot()[0]
         if 'retraced_m' in out and start>=0:
             out['retraced_m']=sum(distance(xy(a),xy(b)) for a,b in zip(path[start:],path[start+1:]))
-        return self.attach_observation(out)
+        return self.attach_observation(out) if include_observation else out
 
-    def observe_forward(self, after=None, require_pose=False, deadline=None, *, clearance_distance_m=None):
+    def observe_forward(self, after=None, require_pose=False, deadline=None, *, remember=True):
         frame_deadline = time.monotonic() + self.controller.cfg['frame_timeout_s']
         if deadline is not None:
             frame_deadline = min(frame_deadline, deadline)
@@ -195,9 +210,11 @@ class Robot:
                 waiting_reason = no_frame
             if self.controller.cancelled.is_set():
                 raise InterruptedError('capture cancelled')
+            if self.controller.superseded.is_set() and (require_pose or deadline is not None):
+                raise InterruptedError('superseded by a newer navigate_relative request')
             remaining = frame_deadline - time.monotonic()
             if remaining <= 0:
-                raise RuntimeError(waiting_reason)
+                raise RGBDNotReady(waiting_reason)
             self.controller.cancelled.wait(min(remaining, self.controller.cfg['period_s']))
         out = BytesIO()
         Image.fromarray(frame.rgb).save(out, format='PNG')
@@ -218,20 +235,37 @@ class Robot:
                     pose_pairing=paired[1] if paired else 'unavailable',
                     pose_pair_max_error_s=paired[2] if paired else None)
         self._sync_places()
-        with self.evidence_lock:
-            node_id = len(self.evidence)
-            observation['observation_id'] = node_id
-            location = Path(self.evidence_directory.name) / f'{node_id}.png'
-            save_frame(location, out.getvalue())
-            self.evidence.append(dict(metadata=observation, location=location))
-        observation['node_id']=self.places.associate(observation.get('paired_pose'),node_id)
+        if remember and not self.controller.cancelled.is_set():
+            with self.evidence_lock:
+                previous = next(reversed(self.evidence.values()), None)
+                same = (previous is not None and all(previous['metadata'].get(k) == observation.get(k)
+                                                     for k in ('sampled_ms', 'time_domain', 'sampled_monotonic')))
+                node_id = previous['metadata']['observation_id'] if same else self.next_observation
+                observation['observation_id'] = node_id
+                if same:
+                    previous['metadata'] = observation
+                else:
+                    self.next_observation += 1
+                    location = Path(self.evidence_directory.name) / f'{node_id}.png'
+                    save_frame(location, out.getvalue())
+                    self.evidence[node_id] = dict(metadata=observation, location=location)
+                observation['node_id'] = self.places.associate(observation.get('paired_pose'), node_id)
+                self._retain_place_frames()
+                while len(self.evidence) > self.window_frames:
+                    expired, record = self.evidence.popitem(last=False)
+                    if expired not in self.pinned_evidence:
+                        record['location'].unlink(missing_ok=True)
+        else:
+            observation.update(observation_id=None, node_id=None)
         observation['node_kind']='place'
-        if clearance_distance_m is not None:
-            observation['forward_clearance'] = self.controller.forward_clearance(frame, clearance_distance_m)
-        return dict(observation,rgb=base64.b64encode(out.getvalue()).decode(),historical=False,**self.places.page())
+        return dict(observation,rgb=base64.b64encode(out.getvalue()).decode(),historical=False)
 
     def observe_node(self, place=None, offset=0):
-        listing=self.places.page(offset=offset)
+        listing=self.places.page(offset=offset, include_evidence=True)
+        listing=self._navigation_state(listing)
+        listing['places'] = self._available_place_images(listing['places'])
+        for row in listing['places']:
+            row.pop('observation_id', None)
         if place is None:
             return dict(listing,node_kind='place',historical=True)
         if type(place) is not int:
@@ -240,40 +274,56 @@ class Robot:
         if index is None:
             return dict(listing,status='failed',node_id=place,historical=True,reason='place has no recorded picture')
         with self.evidence_lock:
-            record=self.evidence[index]
+            record=self.evidence.get(index) or self.pinned_evidence.get(index)
+            if record is None:
+                return dict(status='failed', node_id=place, historical=True, reason='unpinned image expired from the sliding window')
             return dict(record['metadata'],node_id=place,node_kind='place',name=label.get('name'),
                         caption=label.get('caption',''),historical=True,
                         rgb=base64.b64encode(read_frame(record['location'])).decode())
 
-    def observe_stopped(self):
-        c = self.controller
-        if not c.lease.acquire(blocking=False):
-            raise RuntimeError('another motion is active')
+    def planner_observation(self):
+        """Read the latest fresh RGB-D cache without stopping or waiting for a new frame."""
         try:
-            stop = c.stop()
-            if not stop['stop_confirmed']:
-                raise RuntimeError(stop['reason'])
-            observation = {}
-            after = None if c.cancelled.is_set() else time.monotonic()
-            observation = self.observe_forward(after=after)
-            self._sync_places()
-            path, labels, _, place_error = self.places.snapshot()
-            _, pose = self.sensors.snapshot()
-            current = None
-            if pose and 0 <= time.monotonic() - pose.received <= c.cfg['max_age_s']:
-                current = asdict(pose)
-            pose = observation.get('paired_pose') or current
-            result = dict(rgb=observation.get('rgb'), pose=pose,
-                          trajectory=compact_trajectory(xy(sample) for sample in path))
-            if current and path and not place_error and current['frame_id'] == path[0].frame_id:
-                anchor = labels.get(0, {}).get('anchor', xy(path[0]))
-                start_distance = distance([current['x'], current['y']], anchor)
-                start_tolerance = self.places.arrival_tolerance(0)
-                result.update(start_distance_m=start_distance, start_arrival_tolerance_m=start_tolerance,
-                              at_start=start_distance <= start_tolerance)
-            return result
-        finally:
-            c.lease.release()
+            observation = self.observe_forward(deadline=time.monotonic(), remember=not self.controller.ended)
+        except RuntimeError as exc:
+            # Action/stop feedback must remain available while the camera is
+            # stale. Never attach a stale image just to deliver these results.
+            frame, _ = self.sensors.snapshot()
+            now = time.monotonic()
+            observation = dict(observation_available=False, observation_error=str(exc), historical=False,
+                               frame_source_age_s=(now-frame.sampled_monotonic if frame and frame.sampled_monotonic is not None else None),
+                               frame_receive_age_s=(now-frame.received if frame else None),
+                               rgbd_last_rejection=self.sensors.rgbd_rejection)
+        return self.observation_state(observation)
+
+    def observation_state(self, observation):
+        c = self.controller
+        _, current = self.sensors.snapshot()
+        pose = observation.get('paired_pose') or (observation.get('pose_context') if observation.get('pose_context_fresh') else None)
+        if pose is None and current and 0 <= time.monotonic()-current.received <= c.cfg['max_age_s']:
+            pose = asdict(current)
+        with self.action_lock:
+            records = list(self.actions.values())
+            actions = [dict(record) for record in records if record['status'] == 'running' or record in records[-4:]]
+        observation.update(pose=pose, motion_active=c.lease.locked(), ended=c.ended,
+                           cancelled=c.cancelled.is_set(), actions=actions,
+                           observation_window_frames=self.window_frames)
+        with self.evidence_lock:
+            observation['window_observation_ids'] = list(self.evidence)
+            observation['pinned_observation_ids'] = list(self.pinned_evidence)
+        if 'stop_command_sent' in c.last_stop:
+            observation['stop'] = dict(c.last_stop)
+        with self.places.lock:
+            start = self.places.path[0] if self.places.path else None
+            anchor = self.places.labels.get(0, {}).get('anchor')
+            error = self.places.error
+        if (start and current and not error and current.frame_id == start.frame_id
+                and 0 <= time.monotonic() - current.received <= c.cfg['max_age_s']):
+            distance_m = distance([current.x, current.y], anchor or [start.x, start.y])
+            tolerance = self.places.arrival_tolerance(0)
+            observation.update(start_distance_m=distance_m, start_arrival_tolerance_m=tolerance,
+                               at_start=distance_m <= tolerance)
+        return observation
 
     def monitor(self, task_id, image=True, turn_cursor=None):
         """Read cached sensors and task memory without capture, heartbeat or motion."""
@@ -295,9 +345,13 @@ class Robot:
                             navigation_valid=False, place_error=None, coordinate_frame='odom', frame_id=None)
             map_age = None
         place_error = owner[1].error
+        # Cached graph associations can outlive their image files. Copy rows so
+        # availability never mutates the background graph's cached listing.
+        map_data = dict(map_data, places=self._available_place_images(map_data['places']))
         if place_error and place_error != map_data['place_error']:
             map_data = dict(map_data, navigation_valid=False, place_error=place_error,
                             places=[dict(p, route=None, route_m=None) for p in map_data['places']])
+        map_data = self._navigation_state(map_data)
         stamp = (frame.sampled_monotonic if frame.sampled_monotonic is not None else frame.received) if frame else None
         moves = c.moves
         result = dict(task_id=task_id, observed_at=time.time(), place_map_age_s=map_age,
@@ -340,9 +394,10 @@ class Robot:
         if not task_id or task_id != self.task_id:
             raise ValueError('task ownership mismatch')
         with self.evidence_lock:
-            if not 0 <= observation_id < len(self.evidence):
-                raise ValueError('unknown observation')
-            return read_frame(self.evidence[observation_id]['location'])
+            record = self.pinned_evidence.get(observation_id) or self.evidence.get(observation_id)
+            if record is None:
+                raise ValueError('unknown or expired observation')
+            return read_frame(record['location'])
 
     def health(self):
         c = self.controller
@@ -370,9 +425,11 @@ class Robot:
             control_ready = (c.sdk.control_ready() if hasattr(c.sdk, 'control_ready')
                              else not required_remote or remote_ready)
         return dict(control_ready=control_ready, require_remote_feedback=required_remote,
-                    control_error=control_error, remote_error=getattr(c.sdk, 'remote_error', None), place_navigation_valid=self.places.active and not bool(self.places.error),
+                    control_error=control_error, remote_error=getattr(c.sdk, 'remote_error', None),
+                    place_navigation_valid=self.places.active and not bool(self.places.error) and
+                                           not (c.cancelled.is_set() or c.locked or c.ended),
                     place_error=self.places.error, remote_ready=remote_ready, takeover_reason=c.takeover_reason, name='go2', platform='go2', config_digest=config_digest(c.cfg), functions=['go2__' + t for t in tools] +
-                    ['go2__navigate_primitive', 'go2__heartbeat', 'go2__update_odometry',
+                    ['go2__start_action', 'go2__planner_observation', 'go2__confirm_stop', 'go2__heartbeat', 'go2__update_odometry',
                      'go2__task_state', 'go2__begin_task', 'go2__manual_takeover', 'go2__resume_task'],
                     tools=list(tools), pose_pair_ready=paired is not None,
                     pose_pair_max_error_s=paired[2] if paired else None,
@@ -384,7 +441,6 @@ class Robot:
                     ssh_pose_rejection=getattr(c.sdk, 'pose_rejection', None),
                     vla_enabled=c.cfg.get('vla_enabled', False),
                     vla_url=self.vla.url if self.vla else None,
-                    primitive_actions=dict(forward_m=c.cfg['primitive_step_m'], turn_deg=c.cfg['primitive_turn_deg']),
                     rgbd_ready=rgbd, rgbd_retryable=rgbd_retryable,
                     rgbd_wait_timeout_s=c.cfg['frame_timeout_s'],
                     rgbd_last_rejection=self.sensors.rgbd_rejection if rgbd_retryable else None,
@@ -394,7 +450,7 @@ class Robot:
                     locked=c.locked, ended=c.ended, cancelled=c.cancelled.is_set(),
                     task_claimed=self.task_id is not None, sensor_error=reason, stop=c.last_stop)
 
-    def call(self, fn, inputs):
+    def call(self, fn, inputs, *, include_observation=True):
         if fn in ('go2__manual_takeover', 'go2__begin_task', 'go2__resume_task',
                   'go2__heartbeat', 'go2__update_odometry', 'go2__task_state'):
             return self._call(fn, inputs)
@@ -411,12 +467,13 @@ class Robot:
             self.active_calls += 1
         try:
             no_progress_before = self.controller.no_progress_count
-            result = self._call(fn, inputs)
-            if fn in ('go2__navigate_relative', 'go2__navigate_to_node', 'go2__navigate_primitive',
+            result = self._call(fn, inputs, include_observation=include_observation)
+            if fn in ('go2__navigate_relative', 'go2__navigate_to_node',
                       'go2__scan_surroundings', 'go2__navigate_by_instruction'):
                 result['no_progress_count'] = self.controller.no_progress_count - no_progress_before
                 self._navigation_result(result)
                 raw = {key: result[key] for key in ('status', 'reason', 'moves', 'trajectory', 'predictions',
+                                                     'planned_trajectory', 'target_xy', 'next_waypoint',
                                                      'final_pose', 'stop_confirmed', 'stop_reason') if key in result}
                 raw.update(tool=fn, task_id=self.task_id, recorded_at=time.time())
                 try:
@@ -430,8 +487,114 @@ class Robot:
             with self.task_lock:
                 self.active_calls -= 1
 
+    def _navigation_state(self, state):
+        """Revoking an instruction disables motion without corrupting the map."""
+        c = self.controller
+        if c.cancelled.is_set() or c.locked or c.ended:
+            return dict(state, navigation_valid=False,
+                        place_error=state.get('place_error') or c.takeover_reason or
+                                    c.cancel_reason or 'task cancelled or ended',
+                        places=[dict(p, route=None, route_m=None) for p in state['places']])
+        return state
+
+    def _available_place_images(self, places):
+        with self.evidence_lock:
+            records = {**self.evidence, **self.pinned_evidence}
+            return [dict(p, has_image=bool(
+                (record := records.get(p.get('observation_id'))) and record['location'].is_file()))
+                for p in places]
+
+    def _retain_place_frames(self):
+        """Called under evidence_lock before evicting the ordinary RGB window."""
+        with self.places.lock:
+            retained = {frame['index'] for frame in self.places.frames.values()}
+            retained.update(label['frame'] for label in self.places.labels.values()
+                            if label.get('frame') is not None)
+        for index in retained:
+            if index in self.evidence:
+                self.pinned_evidence[index] = self.evidence[index]
+        for index in list(self.pinned_evidence):
+            if index not in retained:
+                record = self.pinned_evidence.pop(index)
+                if index not in self.evidence:
+                    record['location'].unlink(missing_ok=True)
+
+    def clear_recent_frames(self):
+        with self.evidence_lock:
+            for index, record in self.evidence.items():
+                if index not in self.pinned_evidence:
+                    record['location'].unlink(missing_ok=True)
+            self.evidence.clear()
+
+    @staticmethod
+    def action_feedback(value):
+        """Keep final measured feedback, never retain duplicate image payloads in jobs."""
+        if isinstance(value, dict):
+            return {key: Robot.action_feedback(item) for key, item in value.items()
+                    if key not in ('rgb', 'moves', 'predictions', 'observation', 'intrinsics', 'camera_to_body')}
+        if isinstance(value, list):
+            return [Robot.action_feedback(item) for item in value]
+        return value
+
+    def start_action(self, name, arguments, task_id):
+        allowed = ('navigate_relative', 'navigate_to_node', 'scan_surroundings', 'navigate_by_instruction')
+        if name not in allowed or not isinstance(arguments, dict) or 'task_id' in arguments:
+            raise ValueError('invalid asynchronous motion action')
+        stop_only = (name == 'navigate_relative' and arguments.get('turn_deg') == 0
+                     and arguments.get('distance_m') == 0 and arguments.get('lateral_m', 0) == 0)
+        if not stop_only:
+            try:
+                self.sensors.fresh(self.controller.cfg['max_age_s'], require_pose=False)
+            except RuntimeError as exc:
+                return dict(status='waiting', waiting_for_observation=True,
+                            observation_error=str(exc), reason='remain stopped until fresh camera feedback returns')
+        with self.action_lock:
+            active = next((v for v in self.actions.values() if v['status'] == 'running'), None)
+            if name != 'navigate_relative' and active:
+                return dict(status='busy', action_id=active['action_id'], tool=active['tool'],
+                            reason='scan is still running; continue waiting for completion in automatic observations; '
+                                   'do not repeat the scan or send a zero-distance navigate_relative to wait'
+                            if active['tool'] == 'scan_surroundings' else
+                                   'action is still running; continue waiting for completion in automatic observations')
+            self.next_action += 1
+            identity = self.next_action
+            record = dict(action_id=identity, tool=name, status='running', inputs=arguments,
+                          started_monotonic=time.monotonic())
+            self.actions[identity] = record
+            # Bound completed telemetry independently of the image window.
+            for key in list(self.actions):
+                if len(self.actions) <= 16:
+                    break
+                if self.actions[key]['status'] != 'running':
+                    del self.actions[key]
+        def run():
+            try:
+                result = self.call('go2__' + name, dict(arguments, task_id=task_id), include_observation=False)
+            except Exception as exc:
+                result = dict(status='failed', reason=str(exc))
+            if name == 'scan_surroundings' and result.get('final_pose'):
+                final = result['final_pose']
+                for index, view in enumerate(result.get('frames', []), 1):
+                    paired = view.get('paired_pose')
+                    view['view_index'] = index
+                    if paired and paired.get('frame_id') == final.get('frame_id'):
+                        delta = paired['yaw'] - final['yaw']
+                        view['turn_deg'] = math.degrees(math.atan2(math.sin(delta), math.cos(delta)))
+            feedback = self.action_feedback(result)
+            with self.action_lock:
+                record.update(status=result.get('status', 'failed'), result=feedback,
+                              finished_monotonic=time.monotonic())
+        threading.Thread(target=run, name=f'go2-action-{identity}', daemon=True).start()
+        return dict(status='running', action_id=identity, tool=name,
+                    reason='scan runs asynchronously; continue waiting for completion in automatic observations; '
+                           'do not repeat the scan or send a zero-distance navigate_relative to wait'
+                    if name == 'scan_surroundings' else
+                           'action runs asynchronously; measured results arrive in automatic observations')
+
     def _navigation_result(self, result):
         with self.task_lock:
+            if result.get('waiting_for_observation'):
+                return
             status = result.get('status')
             if status == 'succeeded':
                 self.navigation_failures = 0
@@ -447,7 +610,7 @@ class Robot:
                 self.task_success = False
                 result['success'] = False
 
-    def _call(self, fn, inputs):
+    def _call(self, fn, inputs, *, include_observation=True):
         c = self.controller
         inputs = dict(inputs)
         task_id = inputs.pop('task_id', None)
@@ -493,12 +656,20 @@ class Robot:
                 if self.active_calls:
                     raise RuntimeError('waiting for previous tool calls to finish')
                 self.sensors.fresh(c.cfg['max_age_s'], require_frame=True)
+                self._sync_places()
+                self.places.require_valid()
 
                 def reset_task():
-                    self.places = c.places = Places(c.cfg)
-                    with self.sensors.lock:
-                        self.sensors.invalid_listener = self.places.invalidate
-                        self.places.begin(self.sensors.pose)
+                    self._sync_places()
+                    self.places.require_valid()
+                    self.clear_recent_frames()
+                    with self.action_lock:
+                        self.actions.clear()
+                    # The session map, reference frame, labels and pinned RGB
+                    # survive instruction ownership changes. VLA wp references
+                    # still belong only to the last rollout of this instruction.
+                    with self.places.lock:
+                        self.places.waypoints.clear()
                     self.task_id = new_task_id
                     self.monitor_owner = (new_task_id, self.places)
                     self.task_ids.add(new_task_id)
@@ -509,26 +680,30 @@ class Robot:
 
                 c.rearm(reset_task)
             return dict(accepted=True)
+        if fn == 'go2__start_action':
+            if set(inputs) != {'name', 'arguments'}:
+                raise ValueError('start_action requires name and arguments')
+            return self.start_action(inputs['name'], inputs['arguments'], task_id)
         if fn == 'go2__annotate_node':
             return self.annotate_node(inputs)
         if fn == 'go2__navigate_to_node':
             if set(inputs)!={'target'}:
                 raise ValueError('navigate_to_node requires target')
-            return self.navigate_to_node(inputs['target'])
-        if fn == 'go2__observe_forward':
-            if set(inputs) - {'confirm_stop', 'clearance_distance_m'} or type(inputs.get('confirm_stop', False)) is not bool:
-                raise ValueError('observe_forward accepts confirm_stop and clearance_distance_m')
-            clearance_distance = inputs.get('clearance_distance_m')
-            if clearance_distance is not None and (
-                    type(clearance_distance) not in (int, float)
-                    or not 0 < clearance_distance <= sys.float_info.max):
-                raise ValueError('clearance_distance_m must be positive and finite')
-            if inputs.get('confirm_stop'):
-                if clearance_distance is not None:
-                    raise ValueError('clearance_distance_m requires a regular forward observation')
-                return self.observe_stopped()
-            # Observation always uses a new frame, without any rotation.
-            return self.observe_forward(after=time.monotonic(), clearance_distance_m=clearance_distance)
+            return self.navigate_to_node(inputs['target'], include_observation=include_observation)
+        if fn == 'go2__confirm_stop':
+            if inputs:
+                raise ValueError('confirm_stop accepts no parameters')
+            rejected = c._acquire_relative_motion()
+            if rejected is not None:
+                return rejected
+            try:
+                return c.stop()
+            finally:
+                c.lease.release()
+        if fn == 'go2__planner_observation':
+            if inputs:
+                raise ValueError('planner_observation accepts no parameters')
+            return self.planner_observation()
         if fn == 'go2__observe_node':
             if set(inputs) - {'place', 'offset'}:
                 raise ValueError('observe_node accepts only an optional place ID')
@@ -540,19 +715,16 @@ class Robot:
                 raise ValueError('instruction is required')
             deadline = time.monotonic() + c.cfg['vla_call_timeout_s']
             result = self.vla.run(inputs['instruction'], task_id, self.observe_forward)
-            return self.attach_observation(result, deadline=deadline)
-        if fn in ('go2__navigate_relative', 'go2__navigate_primitive'):
-            if fn == 'go2__navigate_primitive':
-                if set(inputs) != {'actions'}:
-                    raise ValueError('actions is required')
-                result = c.execute(actions=inputs['actions'])
-            else:
-                result = self.navigate_relative(inputs)
-            return self.attach_observation(result)
+            return self.attach_observation(result, deadline=deadline) if include_observation else result
+        if fn == 'go2__navigate_relative':
+            result = self.navigate_relative(inputs)
+            return self.attach_observation(result) if include_observation else result
         if fn == 'go2__scan_surroundings':
-            if inputs:
-                raise ValueError('scan_surroundings accepts no parameters')
-            return c.execute(scan=True, capture=self.observe_forward)
+            if set(inputs) != {'turn_deg'}:
+                raise ValueError('scan_surroundings requires turn_deg')
+            result = c.execute(turn_deg=inputs['turn_deg'], scan=True,
+                               capture=self.observe_forward if include_observation else None)
+            return self.attach_observation(result) if include_observation else result
         if fn == 'go2__cancel_motion':
             return dict(status='cancelled', **c.motion_stop(cancel=True, cancel_reason='cancel_motion requested'))
         if fn == 'go2__terminate_episode':
@@ -569,6 +741,8 @@ class Robot:
                     self.task_success = success
                 if self.task_success is not None:
                     result['success'] = self.task_success
+                if result['ended']:
+                    self.clear_recent_frames()
                 return result
         if fn == 'go2__heartbeat':
             with self.task_lock:
@@ -590,16 +764,11 @@ class Robot:
 
     def attach_observation(self, result, deadline=None):
         self._sync_places()
-        result.update(self.places.page())
-        if self.controller.ended:
+        if self.controller.ended or result.get('status') == 'cancelled':
             return result
         try:
             observation = self.observe_forward(after=time.monotonic(), deadline=deadline)
-            for key in ('places', 'nearest_place', 'you_are_at_xy', 'navigation_valid', 'place_error',
-                        'coordinate_frame', 'frame_id', 'places_total', 'places_offset', 'places_next_offset'):
-                if key in observation:
-                    result[key] = observation.pop(key)
-            result['observation'] = observation
+            result['observation'] = self.observation_state(observation)
         except Exception as exc:
             result['observation_error'] = str(exc)
         return result

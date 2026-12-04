@@ -5,6 +5,7 @@ from io import BytesIO
 import json
 import math
 import os
+from pathlib import Path
 
 from mcp.server.fastmcp import Image
 from PIL import Image as PILImage
@@ -12,6 +13,7 @@ from PIL import Image as PILImage
 from navgpt.robot import GO2_TOOL_DESCRIPTIONS
 from navgpt.robot.places import compact_trajectory
 from navgpt.robot.feedback import motion_summary
+from navgpt.planner.observation_payload import observation_summary
 
 
 def _pose(pose):
@@ -51,16 +53,36 @@ def _scan_frame(view, index, final_pose):
 def register(mcp, call, enter, frame, enable_vla=False):
     async def invoke(name, inputs):
         enter(name)
-        out = await asyncio.to_thread(
-            call, 'go2__' + name,
-            dict(inputs, task_id=os.environ.get('NAVGPT_ROBOT_TASK_ID')))
+        asynchronous = (os.environ.get('NAVGPT_GO2_ASYNC_ACTIONS') == '1' and
+                        name in ('navigate_relative', 'navigate_to_node', 'scan_surroundings', 'navigate_by_instruction'))
+        endpoint = 'go2__start_action' if asynchronous else 'go2__' + name
+        arguments = dict(name=name, arguments=inputs) if asynchronous else inputs
+        out = await asyncio.to_thread(call, endpoint,
+                                      dict(arguments, task_id=os.environ.get('NAVGPT_ROBOT_TASK_ID')))
         out = dict(out)
-        if name in ('scan_surroundings', 'navigate_to_node'):
+        if name == 'annotate_node' and out.get('status') == 'succeeded' and os.environ.get('NAVGPT_GO2_ARCHIVE_DIR'):
+            from .frame_store import save_frame
+            try:
+                recalled = await asyncio.to_thread(call, 'go2__observe_node',
+                    dict(place=out['recorded_place'], task_id=os.environ.get('NAVGPT_ROBOT_TASK_ID')))
+                if not recalled.get('rgb'):
+                    raise RuntimeError(recalled.get('reason', 'no pinned keyframe'))
+                filename = 'keyframe_' + str(recalled['observation_id']) + '.png'
+                save_frame(Path(os.environ['NAVGPT_GO2_ARCHIVE_DIR']) / filename, base64.b64decode(recalled['rgb']))
+                out['keyframe_saved'] = True
+            except Exception as exc:
+                out['keyframe_saved'] = False
+                out['keyframe_error'] = str(exc)
+        if not asynchronous and name in ('scan_surroundings', 'navigate_to_node'):
             feedback = ('status', 'reason', 'stalled', 'no_progress_count', 'stop_confirmed', 'stop_reason', 'stop_command_sent', 'ended', 'success',
                         'consecutive_navigation_failures', 'failure_limit_reached', 'failure_limit_reason')
             full = out
             out = {key: full[key] for key in (*feedback, 'arrived') if key in full}
             out['final_pose'] = _pose(full.get('final_pose'))
+            if 'observation' in full:
+                out['observation'] = full['observation']
+            if 'observation_error' in full:
+                out['observation_error'] = full['observation_error']
             if name == 'scan_surroundings':
                 out['frames'] = [
                     _scan_frame(view, index, out['final_pose'])
@@ -68,25 +90,40 @@ def register(mcp, call, enter, frame, enable_vla=False):
                 ]
             else:
                 out.update({key: full[key] for key in ('went_to_place', 'route_m', 'retraced_m',
-                            'position_error_m', 'arrival_tolerance_m') if key in full})
+                            'position_error_m', 'arrival_tolerance_m', 'planned_trajectory',
+                            'target_xy', 'next_waypoint') if key in full})
                 out['trajectory'] = compact_trajectory(
                     (sample['x'], sample['y']) if isinstance(sample, dict) else sample for sample in full.get('trajectory', []))
         elif name == 'navigate_relative':
             out = motion_summary(out)
         elif name == 'navigate_by_instruction':
             out = motion_summary(out)
-        elif name == 'observe_forward' and inputs.get('confirm_stop'):
-            out['instruction'] = os.environ.get('NAVGPT_INSTRUCTION', '')
-            out['pose'] = _pose(out.get('pose'))
+        # SDK backends reason again after MCP feedback. Supply a current view
+        # even for memory tools, without a model-selected observation call.
+        # Movement already captured a post-action frame; never capture it twice.
+        needs_image = (name not in ('cancel_motion', 'terminate_episode') and not out.get('ended')
+                       and out.get('status') != 'cancelled' and not out.get('observation_error')
+                       and 'observation' not in out)
+        if needs_image:
+            try:
+                out['observation'] = await asyncio.to_thread(
+                    call, 'go2__planner_observation',
+                    dict(task_id=os.environ.get('NAVGPT_ROBOT_TASK_ID')))
+            except Exception as exc:
+                out['observation_error'] = str(exc)
 
         content = []
-        def unpack(observation):
+        def unpack(observation, scan=False):
             observation = dict(observation)
             rgb = observation.pop('rgb', None)
+            if not scan:
+                # Async completions are delivered by the runtime's observation
+                # stream, whose acknowledgement state is local to that process.
+                observation = observation_summary(observation, [] if os.environ.get('NAVGPT_GO2_ASYNC_ACTIONS') == '1' else None)
             if rgb:
                 blob = base64.b64decode(rgb)
                 frame(blob, name)
-                if name == 'scan_surroundings':
+                if scan:
                     content.append(observation['label'])
                     encoded = BytesIO()
                     with PILImage.open(BytesIO(blob)) as image:
@@ -95,21 +132,21 @@ def register(mcp, call, enter, frame, enable_vla=False):
                 else:
                     content.append(Image(data=blob, format='png'))
             return observation
-        if 'rgb' in out:
-            out = unpack(out)
-        if 'observation' in out:
-            out['observation'] = unpack(out['observation'])
         if 'frames' in out:
-            out['frames'] = [unpack(f) for f in out['frames']]
+            out['frames'] = [unpack(f, scan=True) for f in out['frames']]
+        if 'rgb' in out:
+            if name == 'observe_node':
+                content.append('历史地点图，不代表当前前方：')
+            current = out.pop('observation', None)
+            out = unpack(out)
+            if current is not None:
+                out['observation'] = current
+        if 'observation' in out:
+            if name == 'observe_node':
+                content.append('自动提供的当前前向图：')
+            out['observation'] = unpack(out['observation'])
         content.insert(0, json.dumps(out, ensure_ascii=False, separators=(',', ':')))
         return content
-
-    @mcp.tool(description=GO2_TOOL_DESCRIPTIONS['observe_forward'])
-    async def observe_forward(confirm_stop: bool = False, clearance_distance_m: float | None = None) -> list:
-        inputs = {'confirm_stop': True} if confirm_stop else {}
-        if clearance_distance_m is not None:
-            inputs['clearance_distance_m'] = clearance_distance_m
-        return await invoke('observe_forward', inputs)
 
     @mcp.tool(description=GO2_TOOL_DESCRIPTIONS['observe_node'])
     async def observe_node(place: int | None = None, offset: int = 0) -> list:
@@ -124,8 +161,8 @@ def register(mcp, call, enter, frame, enable_vla=False):
         return await invoke('navigate_to_node',dict(target=target))
 
     @mcp.tool(description=GO2_TOOL_DESCRIPTIONS['scan_surroundings'])
-    async def scan_surroundings() -> list:
-        return await invoke('scan_surroundings', {})
+    async def scan_surroundings(turn_deg: float) -> list:
+        return await invoke('scan_surroundings', dict(turn_deg=turn_deg))
 
     @mcp.tool(description=GO2_TOOL_DESCRIPTIONS['navigate_relative'])
     async def navigate_relative(turn_deg: float, distance_m: float, lateral_m: float = 0.) -> list:

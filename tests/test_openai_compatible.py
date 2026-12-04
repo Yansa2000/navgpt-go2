@@ -260,9 +260,19 @@ m.run()
                     blob = (root / 'planner_inputs' / name).read_bytes()
                     return 'data:image/jpeg;base64,' + base64.b64encode(blob).decode()
                 return value
+            def redacted(value):
+                if isinstance(value, dict): return {k: redacted(v) for k, v in value.items()}
+                if isinstance(value, list): return [redacted(v) for v in value]
+                if isinstance(value, str) and value.startswith('data:image/'):
+                    import hashlib
+                    mime, encoded = value.split(',', 1)
+                    extension = 'jpg' if 'jpeg' in mime else 'png'
+                    return 'artifact-unavailable:' + hashlib.sha256(base64.b64decode(encoded)).hexdigest() + '.' + extension
+                return value
             for event, actual in zip(inputs, requests):
                 snapshot = json.loads((root / 'planner_inputs' / (event['request_id'] + '.json')).read_text())
-                self.assertEqual(restore(snapshot['input']), actual)
+                self.assertEqual(snapshot['input'] if go2 else restore(snapshot['input']), redacted(actual) if go2 else actual)
+                if go2: self.assertFalse(snapshot['images_saved'])
                 self.assertNotIn('Authorization', snapshot['input'])
             responses = [e for e in events if e['kind'] == 'planner_response']
             self.assertEqual(len(responses), len(successes))

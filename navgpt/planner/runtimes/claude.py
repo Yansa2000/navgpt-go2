@@ -206,6 +206,11 @@ class ClaudePlannerRuntime:
     # ── the session ──
 
     async def run(self, ctx: EpisodeContext, sink: EventSink) -> SessionOutcome:
+        from ..observations import MotionObservationStream
+        async with MotionObservationStream(ctx, sink):
+            return await self._run(ctx, sink)
+
+    async def _run(self, ctx: EpisodeContext, sink: EventSink) -> SessionOutcome:
         from claude_agent_sdk import (
             AssistantMessage,
             ClaudeSDKClient,
@@ -262,11 +267,16 @@ class ClaudePlannerRuntime:
                     )
 
                 from ..conversation import forward_queries
-                await client.query(ctx.first_prompt)
+                from ..observations import claude_prompt
+                async def prepare_input(text):
+                    return await claude_prompt(ctx, text, sink)
+                await client.query(await prepare_input(ctx.first_prompt))
                 queued = []
+                stream = getattr(ctx, "observation_stream", None)
                 while True:
                     sink.emit("planner_response_start", {})
-                    delivery = asyncio.create_task(forward_queries(client, ctx.user_messages, queued)) if ctx.user_messages else None
+                    delivery = asyncio.create_task(forward_queries(client, ctx.user_messages, queued, prepare_input)) if ctx.user_messages else None
+                    live_delivery = asyncio.create_task(stream.query(client, queued)) if stream and stream.task else None
                     try:
                         async for message in client.receive_response():
                             record_raw(message)
@@ -295,6 +305,8 @@ class ClaudePlannerRuntime:
                                 blocks = content if isinstance(content, list) else []
                                 for block in blocks:
                                     if isinstance(block, ToolResultBlock):
+                                        if stream and stream.task:
+                                            stream.mark_running(_tool_result_texts(block))
                                         sink.emit("tool_result", {
                                             "tool_use_id": block.tool_use_id,
                                             "texts": _tool_result_texts(block),
@@ -308,12 +320,32 @@ class ClaudePlannerRuntime:
                                 result_msg = message
 
                     finally:
+                        if live_delivery:
+                            live_delivery.cancel()
+                            await asyncio.gather(live_delivery, return_exceptions=True)
                         if delivery:
                             delivery.cancel()
                             await asyncio.gather(delivery, return_exceptions=True)
                     if delivery and not delivery.cancelled() and delivery.exception():
                         raise delivery.exception()
 
+                    if (stream and stream.task and queued and not (sink.last_step_result or {}).get('ended')
+                            and (ctx.max_turns is None or sink.planner_turns.count < ctx.max_turns)):
+                        queued.pop()
+                        continue
+                    if (stream and stream.task and (stream.active or stream.pending_results or stream.waiting_for_frame)
+                            and not (sink.last_step_result or {}).get('ended')
+                            and (ctx.max_turns is None or sink.planner_turns.count < ctx.max_turns)):
+                        message = None
+                        if stream.waiting_for_frame:
+                            message = await stream.wait_for_recovery_or_message()
+                        else:
+                            await stream.next_frame()
+                        await client.query(await prepare_input(message['text'] if message else '依据最新画面和异步动作反馈继续任务。'))
+                        if message:
+                            ctx.user_messages.acknowledge(message)
+                        queued.clear()
+                        continue
                     if (not ctx.user_messages or (sink.last_step_result or {}).get('ended')
                             or (ctx.max_turns is not None and sink.planner_turns.count >= ctx.max_turns)
                             or getattr(result_msg, 'subtype', None) != 'success'
@@ -322,8 +354,10 @@ class ClaudePlannerRuntime:
                     if queued:
                         queued.pop()
                         continue
+                    from ..observations import confirm_wait_stop
+                    await confirm_wait_stop(ctx, sink)
                     message = await ctx.user_messages.receive(waiting=True)
-                    await client.query(message['text'])
+                    await client.query(await prepare_input(message['text']))
                     ctx.user_messages.acknowledge(message)
 
         # The Agent SDK sets is_error=True even on a clean subtype="success"

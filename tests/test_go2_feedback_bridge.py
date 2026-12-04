@@ -267,7 +267,7 @@ class VLABridgeTests(unittest.TestCase):
         release.set()
         time.sleep(.03)
         self.c.heartbeat()
-        self.c.execute(actions=[1])
+        self.c.execute(0, .1)
         self.assertFalse(self.sdk.moves)
         self.assertTrue(self.c.locked)
         with self.assertRaises(ValueError):
@@ -277,20 +277,20 @@ class VLABridgeTests(unittest.TestCase):
         self.c.takeover_stop.join(timeout=.5)
         self.robot.call('go2__resume_task', {'task_id':'task','new_task_id':'next'})
         with self.assertRaisesRegex(ValueError, 'ownership'):
-            self.robot.call('go2__navigate_primitive', {'task_id':'task','actions':[1]})
+            self.robot.call('go2__navigate_relative', {'task_id':'task','turn_deg':0,'distance_m':.1})
         self.assertIsNone(self.robot.monitor('next', image=False)['takeover_reason'])
         self.assertTrue(self.robot.health()['motion_ready'])
         resumed = self.robot.call('go2__navigate_relative',
                                   dict(task_id='next', turn_deg=0., distance_m=.05))
         self.assertEqual(resumed['status'], 'succeeded', resumed['reason'])
 
-    def test_wireless_takeover_during_motion_stops_remaining_primitives(self):
+    def test_wireless_takeover_during_relative_motion_stops_and_latches(self):
         self.sdk.cfg = self.cfg
         self.sdk.takeover = threading.Event()
         self.sdk.takeover_handler = self.c.manual_takeover
         self.sdk.takeover_reason = self.sdk.remote_received = None
         results = []
-        worker = threading.Thread(target=lambda: results.append(self.c.execute(actions=[1,1,1])))
+        worker = threading.Thread(target=lambda: results.append(self.c.execute(0, 100)))
         worker.start()
         deadline = time.monotonic()+1
         while not self.sdk.moves and time.monotonic() < deadline:
@@ -302,10 +302,9 @@ class VLABridgeTests(unittest.TestCase):
         before = len(self.sdk.moves)
         SDK._remote(self.sdk,SimpleNamespace(lx=0,ly=0,rx=0,ry=0,keys=0))
         self.c.heartbeat()
-        self.c.execute(actions=[1])
+        self.c.execute(0, .1)
         self.assertEqual(before,len(self.sdk.moves))
         self.assertEqual(results[0]['status'],'cancelled')
-        self.assertLess(len(results[0]['actions_executed']),3)
         self.assertTrue(results[0]['stop_confirmed'])
         self.assertEqual(self.sdk.velocity,0.)
         self.c.takeover_stop.join(timeout=.5)
@@ -438,8 +437,6 @@ class VLABridgeTests(unittest.TestCase):
         worker = threading.Thread(target=lambda: result.append(self.navigate()))
         worker.start()
         self.assertTrue(entered.wait(timeout=1))
-        rejected = self.c.execute(actions=[1])
-        self.assertIn('another motion', rejected['reason'])
         self.robot.call('go2__cancel_motion',{'task_id':'task'})
         worker.join(timeout=.5)
         self.assertFalse(worker.is_alive())
@@ -452,6 +449,37 @@ class VLABridgeTests(unittest.TestCase):
         release.set()
         time.sleep(.03)
         self.assertFalse(self.sdk.moves)
+
+    def test_relative_request_preempts_vla_inference_and_discards_late_reply(self):
+        entered, release = threading.Event(), threading.Event()
+        original = self.request
+        def delayed(endpoint, data=None):
+            if endpoint == '/predict':
+                entered.set()
+                release.wait(2)
+            return original(endpoint, data)
+        self.bridge.request.side_effect = delayed
+        result = []
+        worker = threading.Thread(target=lambda: result.append(self.navigate()))
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            replacement = self.robot.call('go2__navigate_relative',
+                                          dict(task_id='task', turn_deg=0, distance_m=.15))
+            worker.join(1)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(result[0]['status'], 'cancelled', result)
+            self.assertIn('superseded', result[0]['reason'])
+            self.assertEqual(replacement['status'], 'succeeded', replacement)
+            before = len(self.sdk.moves)
+        finally:
+            release.set()
+            worker.join(1)
+        time.sleep(.03)
+        self.assertEqual(len(self.sdk.moves), before)
+        self.assertFalse(self.c.cancelled.is_set())
+        self.assertIsNone(self.bridge.session)
+        self.assertTrue(any(endpoint == '/cancel' for endpoint, _ in self.requests))
 
     def test_wrong_reference_and_backward_prediction_never_execute(self):
         original = self.request
@@ -601,9 +629,7 @@ class VLABridgeTests(unittest.TestCase):
         self.assertIn('moved',result['reason'])
         self.assertFalse(self.sdk.moves)
 
-    def test_primitive_and_relative_also_execute_through_robot_service(self):
-        out = self.robot.call('go2__navigate_primitive',{'task_id':'task','actions':[1]})
-        self.assertEqual(out['status'],'succeeded',{k:out[k] for k in ('status','reason')})
+    def test_relative_also_executes_through_robot_service(self):
         before = self.sensors.pose.x
         out = self.robot.call('go2__navigate_relative',{'task_id':'task','turn_deg':0.,'distance_m':.10})
         self.assertEqual(out['status'],'succeeded',{k:out[k] for k in ('status','reason')})

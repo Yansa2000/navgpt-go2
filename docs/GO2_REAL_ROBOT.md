@@ -282,12 +282,28 @@ SSH 启动和运动请求的外层等待预算包含这些查询重试。
 并以 `ObstaclesAvoidClient.Move(vx, vy, yaw)` 发送速度。`navigate_relative` 的可选参数
 `lateral_m` 支持保持朝向的纯横移，左正右负，转角和前进距离都须为 0。
 当前 `go2.yaml` 的横移上限为 2 米和 0.50 米/秒。控制器通过里程计核对横向位移和朝向。
-`distance_m` 为负时只允许 `turn_deg=0`，并且整段须位于当前朝向已走过的连续直线上。
-倒退速度绝对值最多 0.30 米/秒。
+`distance_m` 为负时只允许 `turn_deg=0`，按当前朝向直线后退。授权条件为本会话连续历史路径
+在当前后退轴左右各 30° 的扇形内覆盖所请求的后退投影距离；原地转向样本不再仅因历史朝向
+变化而清除空间覆盖。检查仍不能跨越里程计断点或坐标系，历史距离不足或路径超出扇形时拒绝。
+倒退速度绝对值最多 0.30 米/秒，执行期间仍核对当前朝向、横向偏移及新鲜反馈。
+该规则是历史空间覆盖判断，不代表有后向实时障碍检测。
 停车发送零速度，再用 `UseRemoteCommandFromApi(False)` 交还遥控权。SDK Move 使用无响应请求，
 返回 0 只确认发送成功，实际位移和停稳仍由连续位姿、速度反馈判定。
 当前配置把速度反馈停稳确认延后至任务结束。任务中 `stop_command_sent=true` 且
 `stop_confirmed=null` 表示停车命令已发送，尚未确认停稳。
+
+机器人执行层控制器为 `navgpt/robot/go2.py` 中的 `Controller`：上接 Robot HTTP/MCP
+运动工具，下接本机或 SSH 的 Unitree 避障 SDK。前进、后退和横移使用
+`no_progress_command_count: 10` 替代原来的 8 秒平移无进展计时。
+检测器位于 `navgpt/robot/progress.py`，将新鲜 SDK 样本与采集前已发送的相似指令配对，
+同一样本不重复计数。指令各分量允许 `no_progress_command_tolerance: 0.05` 的绝对变化
+或 15% 的相对变化，明显改变指令、恢复实际位移或反馈暂停后重新计数。
+连续 10 个配对样本的 SDK 平面速度不超过 `no_progress_speed_epsilon_mps: 0.02` 时
+触发无进展；若瞬时速度有抖动，同一个 10 样本窗口的净里程计速度也接近零、且位移范围
+不超过 `progress_epsilon: 0.03` 米，同样触发。触发后停车确认、返回 `stalled=true`，任务保留。
+仅发送了 10 次但没有对应的新鲜反馈不会触发此判定；过期反馈仍走原有停车等待逻辑。
+旧参数 `no_progress_timeout_s` 已移除，配置校验会提示迁移。
+原地转向仍使用 `turn_no_progress_timeout_s` 和角度进展判断，整个动作仍受 `action_timeout_s` 限制。
 机载断流、命令超时和人工接管时由会话请求停车，SDK 调用本身受 RPC 超时约束。
 
 `robot.ssh.python` 指向机载 SDK 解释器。需要额外 SDK 环境变量时，
@@ -515,9 +531,9 @@ Go2 启用 VLA 后额外注册 `navigate_by_instruction`，使用独立 `/predic
 1. 扫描在一个位置依次采图，采集时刻不同，机体旋转还会使有安装偏移的相机
    光心发生位置变化。机器人和相机存在转向误差，动态场景与同时刻四相机输入
    也不同；应保留每张图的真实时间、朝向和位姿上下文，验证模型适应性。
-2. 当前扫描为逆时针 `0/90/180/270°`，对应 **前、左、后、右**。
-   模型接口顺序是 **前、右、后、左**，须按 `[0, 3, 2, 1]` 重排，并检查
-   实际朝向误差。恢复入口朝向后还可以显式重取前图，减少前图过旧的问题。
+2. 当前扫描按 `scan_surroundings(turn_deg)` 连续转动，不保证采到四个正交方向。
+   四视角适配需依据每帧实测朝向选择图像，并按模型要求的 **前、右、后、左** 排列，
+   检查实际朝向误差；恢复入口朝向后还应重取前图，减少前图过旧的问题。
 3. 全部四帧成功采集、机器人恢复入口朝向并确认停稳后，才可把这一组作为
    一次推理的输入。缺帧、中断、超时或朝向恢复失败时丢弃该组，不用旧扫描、
    空图或复制前图补齐；前、右、后、左的名称相对于这次扫描的入口朝向。
@@ -576,7 +592,7 @@ Go2 服务已经启动。服务实际运行当前加载权重的预处理、单�
 有活动预测任务时禁止重新验收，以免破坏视觉历史。建议单独启动 VLA、完成验收，
 再启动 Go2/Planner；`launch` 可以复用已验收的同一服务。全新 `launch` 不会替你
 自动通过场景验收；首次预检失败后若要保留它启动的服务，使用 `--keep-services`，
-完成验收后运行任务。无 VLA 九工具模式不要求这些检查。
+完成验收后运行任务。无 VLA 七工具模式不要求这些检查。
 
 本次实际加载 `configs/paths.yaml` 指向的 NavGPT3-4B：权重检查通过，718 个张量、
 2 个分片。使用仓库已有仿真前图连续推理两次，单路历史长度为 1、2，均输出八个
@@ -584,7 +600,7 @@ Go2 服务已经启动。服务实际运行当前加载权重的预处理、单�
 的单前向推理链路能运行；报告保留 `passed: false`，不会把仿真图烟测当作 D455
 实景四类行为验收，也没有发送 Go2 运动命令。
 
-## 5. 现场配置与可选的十工具模式
+## 5. 现场配置与可选 VLA 工具
 
 ```bash
 cp configs/experiments/go2.example.yaml configs/experiments/go2.yaml
@@ -592,15 +608,14 @@ cp configs/experiments/go2.example.yaml configs/experiments/go2.yaml
 
 示例不是现场标定。填写网卡、真实状态话题、相机序列号、光学到机体外参、
 速度/角速度和停止容差。仅在受控区域确认机体旋转净空后，设置
-`rotation_clearance_confirmed: true`。`primitive_step_m` 和
-`primitive_turn_deg` 单独配置基础动作尺寸，不能直接照搬仿真运动步长。
+`rotation_clearance_confirmed: true`。运动尺寸由每次 `navigate_relative` 请求指定。
 
-`planner.tools` 已在样例中显式列出：
+工具清单由平台及 `robot.vla_enabled` 自动生成，无需在样例中配置 `planner.tools`。
+以下为启用 VLA 时的清单，关闭 VLA 时不包含 `navigate_by_instruction`：
 
 ```yaml
 planner:
   tools:
-    - observe_forward
     - observe_node
     - annotate_node
     - navigate_to_node
@@ -613,21 +628,23 @@ planner:
 
 | 工具 | 语义 |
 | --- | --- |
-| `observe_forward()` | 取新鲜前图并附地点列表，图像独立保存 `observation_id` |
-| `observe_node()` | 列出任务内 odom 地点，不附图、不补拍 |
+| `observe_node()` | 列出会话内 odom 地点，不附图、不补拍 |
 | `observe_node(place=0)` | 回看地点 0 的已有原图和采集信息，不移动 |
-| `annotate_node(name, caption, place=None, clause=None)` | 为地点命名，保存本次站立位置作为返回锚点 |
+| `annotate_node(name, caption, place=None, clause=None)` | 为地点命名，内部保存返程锚点；只返回地点 ID、名称和标注状态 |
 | `navigate_to_node(target)` | 按地点 ID、名称、坐标选点或已执行 VLA 关键帧沿历史路径导航，返回实际行走的坐标轨迹 |
-| `scan_surroundings()` | 扫描四面并恢复入口朝向，返回各方向的前视图和可用位姿 |
+| `scan_surroundings(turn_deg)` | Planner 指定扫描角度，左正右负，非零且绝对值不超过 360°；停在终点，不自动恢复朝向 |
 | `navigate_by_instruction(instruction)` | 单前向推理、限长执行、停稳重新取图；停止建议由 Planner 判断 |
-| `navigate_relative(turn_deg, distance_m)` | 转向后前进，使用连续里程计与新鲜深度闭环 |
+| `navigate_relative(turn_deg, distance_m)` | 转向后前进；新请求抢占旧动作，等待退出并确认停稳后从实际位姿执行 |
 | `cancel_motion()` | 取消并确认停车，本任务不自动恢复 |
 | `terminate_episode("here")` | 在当前位置停稳后结束 |
 
-表中两个 `observe_node` 调用是同一个工具。整数 ID 与仿真一致表示任务内地点，
+表中两个 `observe_node` 调用是同一个工具。整数 ID 在真机上表示会话内地点，
 图像索引留作内部证据。标注默认复用 0.75 m 内的最近节点，否则创建语义节点；
 也支持显式指定已有编号/坐标。
-重复标注会报告替换的名称。导航不要求节点已命名，坐标只匹配已有地点；同名
+地点列表仅由 `observe_node()` 按需返回，观察、标注和运动结果不重复附带。
+返程锚点保存在服务内部，不包含在标注工具返回值中。
+抢占只中断当前动作，不撤销任务；被替换动作不会恢复。停车未确认时拒绝执行新动作。
+导航不要求节点已命名，坐标只匹配已有地点；同名
 选择当前最近者。VLA 返回的 `waypoints` 仅含实际执行过的反馈 pose，使用 `wp N`
 返回，不引用尚未执行的预测航点。
 
@@ -649,8 +666,8 @@ planner:
 ## 6. 启动、预检和单次任务
 
 2026-11-29 软件联调已通过真实 Codex Planner、MCP 子进程、Robot HTTP 和闭环控制器。
-硬件层使用 FeedbackSDK 模拟，测试配置为九工具基础模式。Planner 实际调用
-`observe_forward → navigate_relative(0, 0.10) → terminate_episode`，
+硬件层使用 FeedbackSDK 模拟，测试配置为七工具基础模式。Planner 实际调用
+`自动首图 → navigate_relative(0, 0.10) → terminate_episode`，
 任务正常结束并返回 `stop_confirmed=true`。
 结果保存在 `outputs/go2_software_check/3ed5501b39434087b78ac822261ee2b5/`，
 前端任务页、数据和相机接口均返回 200。
@@ -708,9 +725,9 @@ Planner 后端登录与模型调用、NavGPT 服务内的实时 D455 双流、Go
 
 ### 6.2 按需启动三个进程
 
-以下从仓库根目录执行，无需激活环境。先选择第 7 节的九工具基础模式，或启用
+以下从仓库根目录执行，无需激活环境。先选择第 7 节的七工具基础模式，或启用
 VLA 的十工具模式；所有进程使用同一份实验配置。当前 `go2.yaml` 启用了 VLA，
-不能直接当作九工具模式运行。基础模式跳过终端 V。
+不能直接当作七工具模式运行。基础模式跳过终端 V。
 
 终端 V（仅 VLA 模式）：当前笔记本使用 GPU 0。
 
@@ -784,8 +801,75 @@ curl --noproxy '*' -X POST http://127.0.0.1:9300/call/go2__manual_takeover \
 和可选图像证据。检查实际执行量、失败原因和 `stop_confirmed`，不使用仿真
 SR/SPL。服务崩溃或控制链路丢失不能保证 Python 成功停车，现场保留人工急停。
 
-Planner 可调用 `observe_forward(confirm_stop=true)` 确认停稳，查看用户指令、当前前视图、
-位姿和任务已走轨迹，再决定继续或结束。结束时由 Planner 在 `terminate_episode` 中传入
+前向图由运行器自动送入 Planner：启动、新用户消息、工具反馈及运动中持续采样均有当前图像。
+运动工具复用动作后的前图；地点查询附带的历史图与当前图明确区分。图像带采样时间、
+位姿配对信息和起点距离，正常自动送图不发停车命令，不等待下一帧。`observe_forward` 不再是 Go2 工具。
+相机缺帧、源帧过期或观察请求暂时超时时，运行器确认原地停车并保持任务、心跳和观察重试。
+观察接口在没有新鲜图像时仍返回动作完成及停车反馈，不附旧图；异步动作完成也不等待补拍图像。
+缺图期间不接受排队等待执行的新运动。恢复后，由同一 Planner 会话根据新图和实测停点重新规划；
+被中断动作不会自行续跑。单纯相机超时不调用 `terminate_episode`，不消耗连续导航失败次数；
+用户取消、人工接管及无法确认停车仍按原规则处理。等待期间仍接受用户消息。
+`observation_wait` 记录源帧年龄、接收年龄及丢帧原因，`observation_recovered` 记录恢复。
+相机采集仍在独立线程运行，`robot.observation_hz: 1.0` 控制观察采样频率。
+`robot.observation_min_interval_s: 3.0` 单独限制周期送图间隔；新完成或失败的动作反馈
+绕过此间隔。Codex 每个模型响应间最多追加一条周期观察，等待模型完成文字或工具响应
+再开放下一次周期投递，避免连续新帧反复打断同一次推理。停车且无新结果时不追加观察。
+运动工具立即返回 `status=running` 和 `action_id`；实际位移、转角、停车及失败反馈随后
+放在自动观测的 `actions` 中，按 ID 对应。已完成结果成功投递后不再重复发送；未投递结果
+由运行器保留，即使已退出服务端最近动作列表也不会丢失。观察 JSON 仅保留精简的位姿、
+图像配对、起点距离、停车及动作进展/失败信息；相机内外参、重复位姿和逐帧轨迹不送入模型，
+完整采样及动作结果仍保留在原有日志中。Planner 可在动作执行时继续推理，并用新的
+`navigate_relative` 抢占旧动作。其他运动工具不允许并发，不能把接收确认当成完成。
+`navigate_to_node` 的完成结果额外保留压缩路线：`planned_trajectory` 是选定的计划路线，
+`trajectory` 是本次实际走过的轨迹，`target_xy` 是目标，`next_waypoint` 是最后尝试的路点。
+这两种轨迹分别表示计划和实测，不能用计划轨迹证明已经走过；它们随新增完成结果送达一次，
+不在后续每帧重复携带。服务端动作日志仍保存未压缩的实测采样轨迹。
+Codex 使用活动 turn 的 steer，Claude 使用多模态消息；兼容 API 在下一次 HTTP 推理时
+取最新图，推理请求与异步运动重叠。采样频率不是推理完成频率，慢模型不积压图像队列。
+Codex 的 `planner.codex_idle_timeout_s` 默认是 20 秒：无有效模型输出时中断旧 turn，
+确认收到结束事件并确认机器人停稳后，在原 thread 中携带最新画面、位姿和最近实际动作结果
+继续原任务，不重放已发出的工具调用。用量、审核元数据和持续送图不会重置静默计时。
+运动和 MCP 调用使用工具时限；显式 sleep 按指定时长加静默窗口等待，上下文压缩单独等待
+至少 180 秒。`planner.codex_recovery_max_retries: 5` 允许连续恢复五次，
+`planner.codex_recovery_retry_delay_s: 1.0` 控制 1、2、4、8、16 秒的退避（上限 30 秒）。
+用户等待期间不计时。旧 turn 无法确认结束、工具结果未知、机器人仍在运动、任务已撤销或
+停车失败时不自动续跑；重试耗尽后退出，由任务驱动器执行停车清理。日志中的
+`codex_idle_timeout`、`codex_recovery`、`codex_recovery_exhausted` 分别记录超时、恢复尝试和耗尽。
+用户消息与自动观测在同一 turn 中共用投递锁，等待锁后自动观测合并到最新状态。
+自动投递在等待 `steer` RPC 前预占响应名额，RPC 期间新到的模型完成通知不会被确认回包覆盖。
+动作完成反馈仍可绕过周期送图门限，避免因等待下一次模型输出而滞留。
+`codex_steer_started`、`codex_steer_ack`、`codex_steer_failed`、`codex_steer_cancelled`
+记录来源、turn、观测/动作 ID 和 RPC 耗时；`codex_response_ready` 记录模型响应完成的序号。
+`codex_steer_ack` 只表示 RPC 接受输入，不表示模型已经处理或输出；可用响应序号在 RPC
+前后的变化识别状态切换。上述日志不保存图像正文或用户消息正文。
+待送画面的队列容量为 1，`robot.observation_window_frames` 将服务端普通 RGB 缓存限制为
+16 或 32 帧（默认 16）。相机仍只保存最新一组 RGB-D，里程计配对另有 4096 条样本。
+起点、自动转弯节点和显式 `annotate_node` 的图像单独固定。自动转弯节点保留首次
+匹配成功的位姿配对帧，重复经过不替换；没有匹配帧时不生成图像。显式标注仍可指定
+新的地点参考帧。开启画面保存后，监控每秒尝试将这些帧归档为
+`keyframe_<observation_id>.png`，失败后重试，已存文件跳过；显式标注也会立即尝试归档。
+不再逐帧保存普通图像和模型请求中的普通图片。普通帧超窗即删除，结束时清理临时窗口；
+任务会话关闭时删除实时预览缩略图。地点固定帧跨任务指令保留到机器人服务关闭，
+已归档的地点帧和已有任务日志不自动删除。监控的 `has_image` 按服务端实际文件是否存在返回。
+地点坐标、轨迹与 RGB 缓存分开：同一会话所有指令共用地点图、连续轨迹和坐标系，
+节点 ID、名称、返程锚点及地点参考帧跨指令保留；新指令可沿历史路径导航到旧节点。
+节点 0 和起点距离始终指向会话最初的起点。暂停和人工接管本身不使地图失效，
+期间持续记录连续里程计；坐标系变化、里程计中断等实际错误仍使地图失效，恢复指令不会清除。
+每轮的累计地图快照与关键帧保存在磁盘供前端回看。服务重启后不自动恢复磁盘地图，
+不同会话的坐标不可混用。
+兼容 API 的本地请求上下文由 `robot.planner_history_images: 4` 限制最近图片总数，
+独立于服务端的 16/32 帧 RGB 缓存；工具请求/结果及文字历史保留，文字历史仍按上下文预算压缩。
+Go2 示例配置将兼容 API 的 `planner.context_budget_tokens` 设为 24000；Codex 单独使用
+`planner.codex_auto_compact_tokens: 96000` 设置 `model_auto_compact_token_limit`。
+原生压缩后的摘要仍占用较多上下文，不能直接套用本地历史的低阈值，否则可能在少量新观察
+后反复压缩。SDK 在同一会话内原生压缩历史，日志记录 `context_compaction_start`、
+`context_compaction` 及本次压缩的 `duration_s`，便于区分压缩等待与运动停滞。
+这不是 Codex/Claude 的逐张图片硬上限：SDK 内部历史由各自运行时管理，不能像兼容 API
+的本地请求那样直接删除旧图。服务端删除普通帧也不表示能撤回模型服务已经接收的图像。
+同步调用在运动结束后等待新帧；异步动作完成结果不等待补拍，运行器读取最新缓存并单独投递图像。
+执行层在抢占、接管、结束时停车，运行器在等待用户回复前调用内部 `confirm_stop` 确认停稳；
+这些操作不通过观察工具。配置启用的几何净空检查在前进控制循环中直接使用深度缓存，
+不增加 Planner 查询往返，数据过时或净空未知时暂停/拒绝运动。结束时由 Planner 在 `terminate_episode` 中传入
 `success`，原始 Planner 判定保存在 `result.json` 的 `stop.success`。每条指令结束后，
 用户还需在对话区域选择成功或失败；只有 Planner 显式成功终止且用户核实成功，
 最终评测才记为成功。核实后异步生成 `report-N.html` 和 `report-N.json`，包含任务
@@ -948,11 +1032,11 @@ Go2 服务并重新建立会话。人工接管后，任务窗口会调用 `resum
 
 | 顺序 | 控制台调用或操作 | 通过条件 |
 | --- | --- | --- |
-| 1 | `r = call("observe_forward")` | 前图方向正确，`paired_pose` 有效且配对误差不超过配置；静止时 pose 稳定，采样时间持续更新。 |
+| 1 | `r = call("planner_observation")`（内部送图接口，非 Planner 工具） | 前图方向正确，图像/位姿配对状态明确；内部读取缓存不停车、不等下一帧，时效正常。 |
 | 2 | `r = call("navigate_relative", turn_deg=0, distance_m=0.10)`，再调用 `turn_deg=10, distance_m=0` | 尺量前进方向/距离、左转符号及角度正确；odom 连续，实际误差在预定范围内，两次均确认停止。 |
-| 3 | `r = call("navigate_primitive", actions=[1, 2, 3])` | 按配置前进、左转、右转，执行顺序及实际执行量正确，末尾确认停止。 |
-| 4 | `r = call("scan_surroundings")` | 得到前、左、后、右四张分时图，实际转动与图像方向一致，最后恢复入口朝向并确认停止。 |
-| 5 | `r = call("observe_forward")`，随后 `r = call("annotate_node", name="验收起点", caption="地面标记", clause=1)` | 记录返回的整数地点编号；标注期间不移动、不补拍，锚点为当前实测位置。 |
+| 3 | 运动执行中并发请求新的 `navigate_relative` | 旧动作返回取消，新动作确认停车后从实际位姿执行；旧动作不恢复。 |
+| 4 | `r = call("scan_surroundings", turn_deg=90)` | 连续左转到指定角度并停在终点朝向，实际转动与图像方向一致，确认停稳；异步模式期间自动送图，同步模式附起点和终点图。 |
+| 5 | `r = call("planner_observation")`（内部送图接口，非 Planner 工具），随后 `r = call("annotate_node", name="验收起点", caption="地面标记", clause=1)` | 记录返回的整数地点编号；返回值仅含地点 ID、名称和状态；锚点内部保存为当前实测位置。 |
 | 6 | 在已确认净空的区域依次调用 `navigate_relative`：`turn_deg=0, distance_m=0.80`，以及 `turn_deg=90, distance_m=0.80` | 实际走出 L 形路线；在末端标注“验收终点”，编号必须与起点不同。 |
 | 7 | `r = call("navigate_to_node", target="验收起点")`，随后按终点编号再次调用 | 实际经过原拐角，无切角；分别到标注锚点，`arrived` 和 `stop_confirmed` 均为 true。尺量返回误差满足预定标准。 |
 | 8 | `r = call("observe_node")`，再按起点编号调用 `observe_node(place=编号)` | 列表不带图，地点编号稳定；回看为原始图像与采样信息，不移动、不拍新图。 |
@@ -970,7 +1054,7 @@ Go2 服务并重新建立会话。人工接管后，任务窗口会调用 `resum
 | 取消 | 在上述转动中调用 `r = call("cancel_motion")`，停稳后再次请求移动。 | 转动停止且确认停稳；后续请求无位移，不自动恢复朝向。 |
 | 人工接管 | 在转动中操作实际遥控器的接管按键或摇杆，再归零。 | 停止并记录 `takeover_reason`；归零、心跳恢复、再次请求移动都不续跑。 |
 | 心跳超时 | 在转动中执行 `quit_heartbeat.set()`，Go2 服务与 DDS 保持运行。 | 超过 `heartbeat_timeout_s` 后按控制周期进入停车，确认停稳并撤销任务。 |
-| 相机失效 | 在转动中断开 D455 数据连接，保留 Go2 服务和 DDS。 | 数据失效/超龄后停止并报告原因，确认停稳；恢复相机后不自动续跑。 |
+| 相机失效 | 在转动中断开 D455 数据连接，保留 Go2 服务和 DDS。 | 数据失效/超龄后确认停稳，任务保持等待；恢复采集和新鲜图像后由 Planner 重规划，旧动作不自行续跑。 |
 | 停止未确认 | 机器人已经实际静止后，短暂中断 DDS 链路、保持 HTTP 可达，再请求 `terminate_episode`。 | 返回 `stop_unconfirmed`、`stop_confirmed=false`、`ended=false`，服务锁定；恢复链路后仍拒绝运动。不要在运动中切断控制链路做此项。 |
 
 若任何项目未停稳，使用人工急停并终止本轮验收。D455 近场盲区和视场外通道
@@ -995,7 +1079,7 @@ Go2 服务并重新建立会话。人工接管后，任务窗口会调用 `resum
 4. 结束直接工具会话并重启 Go2 服务，将 `robot.instruction` 设为：
    “取前图，将当前位置标为起点；前进 0.20 米，沿记录路径返回起点并结束；
    不扫描、不调用 VLA。”按第 6 节运行一次 `navgpt run`，检查实际工具顺序、
-   物理返回位置及最终停止。关闭 VLA 的九工具模式也要完成此项，可跳过前 3 项。
+   物理返回位置及最终停止。关闭 VLA 的七工具模式也要完成此项，可跳过前 3 项。
 
 在本轮输出目录记录配置、实际距离/角度/返回误差和各项结论；保留直接工具的
 `calls.jsonl`、原图，以及 Planner 的 `task.jsonl`、`result.json`。全部适用项目
@@ -1035,6 +1119,8 @@ Go2 服务并重新建立会话。人工接管后，任务窗口会调用 `resum
 `/health` 的源年龄和 `pose_pair_ready` 可用于只读检查。图像原始设备时间与
 主机单调时钟不会直接相减。SDK 位置是估计反馈，可能漂移，不是 SLAM 地图。
 
+`scan_surroundings(turn_deg)` 由 Planner 选择方向及角度，单段连续转动到终点后停车，不再固定每 90° 停拍或强制完整一圈。
+中途自动送图；Planner 可用 `navigate_relative(0, 0)` 抢占并提前停车。模型响应有延迟，应预先选定有限扇区。
 `scan_surroundings` 已实现；未实现的是可选四视角 VLA 自动使用扫描图的输入适配，
 不影响当前单前向 VLA 链路。其他未实现的功能包括：SLAM/地图工具、复用其他驱动的 RGB-D
 输出、独立于 Python 的机器人端断链停车保障、相机/控制
@@ -1054,8 +1140,13 @@ Go2 执行标定，不能宣称已获得可靠导航效果。
 
 机器人任务始终启用 RGB-D；Planner 在开放用户指令输入前检查 RGB-D 就绪。
 相机失效后运动会先停车，并在 `feedback_recovery_timeout_s` 内等待新鲜反馈。
+超出当前动作的恢复等待窗口后，任务仍保持原地等待，由运行器持续取图；新鲜图像恢复后
+Planner 再决定下一步，不因缺图直接结束巡逻。物理断连造成采集进程退出时，需要先恢复采集进程。
 无相机的只读 SSH 诊断使用 `--feedback-only` 或 `--check-ssh`，不会开放运动任务。
 完整控制记录写入 `outputs/.go2_service/motion_<task_id>.jsonl`，模型仅收到执行摘要。
+`action_result` 记录异步动作的实际起止及执行结果，评估中的 `timing_source=async_receipt`
+表示工具响应耗时仅是接收确认，实际耗时见 `motion_timing` 和 `motion_actions`。模型推理与
+运动已经可以重叠，二者耗时不能简单相加作为总时长。
 
 ### Planner 调用追踪
 
@@ -1073,8 +1164,9 @@ Go2 执行标定，不能宣称已获得可靠导航效果。
 `tool_use.request_id` 关联输入、耗时、模型输出和工具调用。工具返回保留交付给 Planner 的文本。
 可按 `request_id` 在任务结束后从本地文件关联查询，不向页面新增追踪面板。
 
-图像保存的是模型实际收到的缩放、编码后的字节，以 SHA-256 文件名去重引用；
-`output.save_frames: false` 时仅保留图像摘要，无法回放图像。请求快照不保存认证请求头。
+Go2 普通图像在请求快照中仅记录 SHA-256 摘要（`artifact-unavailable`），关键节点图像单独归档，
+不再保存每次模型请求的所有普通图像。`output.save_frames` 控制实时预览；非 Go2 链路保留原有图像记录策略。
+请求快照不保存认证请求头。
 历史任务没有的输入无法补录；Codex、Claude SDK 的逐轮内部请求未暴露，后台保存
 会话初始输入、可观察到的回复、工具参数与返回，并以 `input_capture=sdk_internal_unavailable`
 明确标注完整内部请求不可获取。原始 SDK 事件保存在 `workdir*/raw.jsonl`。

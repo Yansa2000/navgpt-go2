@@ -4,6 +4,10 @@ platform: go2  # 运行平台；go2 使用真机服务和独立工具清单
 name: go2_forward  # 实验名，用于输出目录及启动日志命名
 
 robot:
+  observation_hz: 1.0  # 观察采样频率，Hz；采样与模型送图节奏分开
+  observation_window_frames: 16  # 最近 RGB 帧窗口，可选 16 或 32；起点、自动转弯及显式标注帧另外保留
+  observation_min_interval_s: 3.0  # 周期送图最小间隔，秒；新完成/失败结果立即投递
+  planner_history_images: 4  # 兼容 API 保留的最近图片数；独立于服务端 RGB 缓存
   # Go2 服务、相机及控制器参数；下列运动数值需按现场标定
   url: http://127.0.0.1:9300  # 机器人 HTTP 服务地址；同时决定服务监听主机/端口和 Planner 连接地址
   instruction: 从当前位置观察环境，按指令前进，到达目标后停止。  # 本次任务的完整指令；任务从机器人当前位置开始
@@ -37,7 +41,7 @@ robot:
   odometry_max_yaw_rps: 4.0  # SDK 位姿连续性检查的转动速度上限，弧度/秒
   odometry_jump_margin_m: 0.05  # 相邻反馈位置跳变检查的额外容差，米；异常跳变不自动重置原点
   odometry_jump_margin_rad: 0.10  # 相邻反馈朝向跳变检查的额外容差，弧度
-  vla_enabled: true  # 启用单前向 navigate_by_instruction；须通过 accept-go2-vla 场景验收；false 时仅使用其余八个工具
+  vla_enabled: true  # 启用单前向 navigate_by_instruction；须通过 accept-go2-vla 场景验收；false 时使用其余七个工具；前向图自动送入 Planner
   vla_max_cycles: 3  # 每次指令工具最多执行的“取前图→推理→短前缀移动→停稳”循环数
   vla_request_timeout_s: 30.0  # 单次 VLA 网络请求超时，秒；推理期间控制器仍检查取消/时效
   vla_call_timeout_s: 180.0  # 一次 VLA 工具调用的总时限，秒；HTTP/MCP 时限由统一策略推导
@@ -48,8 +52,6 @@ robot:
   vla_pose_drift_m: 0.03  # 推理期间/执行前相对参考位姿允许的最大平移漂移，米
   vla_pose_drift_rad: 0.05  # 推理期间/执行前相对参考朝向允许的最大漂移，弧度
   vla_waypoint_scale: [1.0, 1.0, 1.0]  # 原始米制航点 x/y/yaw 的额外标定增益；1 为不缩放，需验证真实模型效果
-  primitive_step_m: 0.10  # 基础动作 1 的前进距离，米；仍由位姿反馈闭环执行
-  primitive_turn_deg: 10.0  # 基础动作 2/3 的左/右转角绝对值，度，范围 (0, 360]
 
   camera:  # 常驻 D455 RGB-D 采集；彩色与深度使用同一分辨率和帧率
     serial: ''  # D455 设备序列号；空字符串由 SDK 选择可用设备，多相机时应明确指定
@@ -70,6 +72,10 @@ robot:
   max_yaw_rps: 0.3  # 转向/航向修正角速度上限，弧度/秒；逆时针为正
   period_s: 0.05  # 控制检查和速度发送的周期，秒；位移由位姿反馈计算，不按等待时长推算
   action_timeout_s: 45.0  # 一次相对移动、完整扫描或整批基础动作共用的控制时限，秒；末尾停车确认/附图还有独立等待
+  no_progress_command_count: 10  # 连续相似平移指令对应 10 个独立反馈样本构成停滞检测窗口
+  no_progress_speed_epsilon_mps: 0.02  # SDK 平面速度或窗口净里程计速度的接近零阈值，米/秒
+  no_progress_command_tolerance: 0.05  # 相似指令各分量绝对容差，另允许 15% 相对变化
+  progress_epsilon: 0.03  # 停滞窗口位移上限；超过 3 厘米不按原地静止判断
   # 同时检查设备采样时间映射后的年龄和主机交付年龄；映射依赖已配置并现场确认的延迟上界。
   max_age_s: 0.3  # RGB-D、连续里程计和 SDK 状态允许的最大数据年龄，秒；超龄会拒绝或停止运动
   frame_timeout_s: 2.0  # 启动检查、观察和转向停稳后等待新帧的最长时间，秒
@@ -94,6 +100,8 @@ vla:  # 单前向 VLA 推理服务；机器人服务调用 /predict，直接使�
   checkpoint: navgpt3-4b  # 模型目录继续从 configs/paths.yaml 的 checkpoints.navgpt3-4b 解析，验收会核对实际加载路径
 
 planner:  # 高层 Planner 配置；由大模型使用下面列出的真机工具
+  context_budget_tokens: 24000  # 兼容 API 的本地文字历史压缩阈值
+  codex_auto_compact_tokens: 96000  # Codex 原生压缩阈值；独立预算，避免低阈值频繁压缩停顿
   runtime: codex  # Planner 后端：codex、claude 或 openai_compatible；对应凭据需预先配置
   model: gpt-6.1-sol  # 所选 Planner 后端提供的模型标识，与 VLA 权重目录独立
   effort: medium  # Planner 推理强度；可选值由所选后端校验
@@ -103,4 +111,4 @@ planner:  # 高层 Planner 配置；由大模型使用下面列出的真机工�
 
 output:  # 任务日志与已交付图像的保存设置
   dir: outputs  # 输出根目录；每次任务保存到 <dir>/<name>/<task_id>/，相对路径以启动目录为准
-  save_frames: true  # 是否将交付给 Planner 的图像保存到任务日志目录；false 仍保留任务内 observe_node 临时证据
+  save_frames: true  # 保存实时预览；普通图像只保留滑窗，起点、自动转弯及显式标注帧单独归档

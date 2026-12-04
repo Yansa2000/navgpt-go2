@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
+import time
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,13 @@ def validate_config(cfg: RunConfig) -> None:
     if cfg.max_budget_usd is not None:
         raise PreflightError("Codex SDK does not report charged USD or enforce a USD cap. "
                              "Set planner.max_budget_usd to null; turn and time limits still apply.")
+    for key in ('codex_idle_timeout_s', 'codex_recovery_retry_delay_s'):
+        value = getattr(cfg, key)
+        if (isinstance(value, bool) or not math.isfinite(value) or value < 0
+                or (key == 'codex_idle_timeout_s' and value == 0)):
+            raise PreflightError(key + ' must be finite and within its allowed range')
+    if type(cfg.codex_recovery_max_retries) is not int or cfg.codex_recovery_max_retries < 0:
+        raise PreflightError('codex_recovery_max_retries must be a nonnegative integer')
     if cfg.max_turns is not None and cfg.max_turns < 1:
         raise PreflightError("max_turns must be positive")
 
@@ -82,10 +91,17 @@ def runtime_config(ctx: EpisodeContext) -> dict[str, Any]:
     # The pinned runtime routes MCP calls through its code-mode host even when
     # code mode itself is disabled. Keep that transport enabled. Preapprove only
     # this explicit simulator tool allowlist; escalation remains deny_all.
-    return {"mcp_servers": servers, "features": {**{k: False for k in disabled}, "code_mode_host": True},
+    config = {"mcp_servers": servers, "features": {**{k: False for k in disabled}, "code_mode_host": True},
             "web_search": "disabled", "project_doc_max_bytes": 0,
             "developer_instructions": "",
             "personality": "none"}
+    if ctx.mcp_env.get('NAVGPT_CONDITION') in ('go2', 'go2_vla'):
+        # Native summaries retain substantial context. A low local-history
+        # budget here can cause repeated expensive compaction with little room
+        # left for the next observation. Keep the two budgets independent.
+        config['model_auto_compact_token_limit'] = int(ctx.mcp_env.get('NAVGPT_CODEX_AUTO_COMPACT_TOKENS', 96000))
+        config['model_auto_compact_token_limit_scope'] = 'total'
+    return config
 
 
 class CodexPlannerRuntime:
@@ -94,15 +110,25 @@ class CodexPlannerRuntime:
     def prepare(self, cfg: RunConfig) -> None:
         import openai_codex  # noqa: F401
         validate_config(cfg)
+        self.cfg = cfg
 
     def describe(self, ctx: EpisodeContext) -> dict[str, Any]:
+        cfg = getattr(self, 'cfg', None) or RunConfig()
         return {"planner_runtime": self.name, "inherent": {
+            "codex_idle_timeout_s": cfg.codex_idle_timeout_s,
+            "codex_recovery_max_retries": cfg.codex_recovery_max_retries,
+            "codex_recovery_retry_delay_s": cfg.codex_recovery_retry_delay_s,
             "sdk_version": version("openai-codex"), "auth": "local Codex account",
             "service_tier": os.environ.get("NAVGPT_CODEX_SERVICE_TIER", "inherited"),
             "cost_usd": "estimate_from_user_supplied_rates",
             "usd_per_million_tokens": dict(CODEX_USD_PER_MILLION), "turn_unit": TURN_UNIT}}
 
     async def run(self, ctx: EpisodeContext, sink: EventSink) -> SessionOutcome:
+        from ..observations import MotionObservationStream
+        async with MotionObservationStream(ctx, sink):
+            return await self._run(ctx, sink)
+
+    async def _run(self, ctx: EpisodeContext, sink: EventSink) -> SessionOutcome:
         from openai_codex import AsyncCodex, ApprovalMode, CodexConfig, Sandbox
         from openai_codex.generated.v2_all import ListMcpServerStatusResponse, ReasoningEffort
         # Set startup overrides as well as thread overrides: unrelated global
@@ -122,6 +148,11 @@ class CodexPlannerRuntime:
         limited = False
         terminal = None
         error = None
+        compaction_started = None
+        from .codex_watchdog import CodexWatchdog, CodexIdleTimeout
+        cfg = getattr(self, 'cfg', None) or RunConfig()
+        retries = 0
+        recent_tools = []
         async with AsyncCodex(startup) as client:
             thread = await client.thread_start(model=ctx.model, cwd=str(ctx.workdir),
                 base_instructions=ctx.briefing, developer_instructions="", config=settings,
@@ -145,13 +176,29 @@ class CodexPlannerRuntime:
             sink.emit("mcp_status", {"status": "connected", "tools": sorted(actual)})
             sink.emit("system_init", {"model": ctx.model, "tools": sorted(actual), "thread_id": thread.id})
             from ..conversation import steer_messages
+            from ..observations import codex_prompt
+            async def prepare_input(text):
+                return await codex_prompt(ctx, text, sink)
             prompt = ctx.first_prompt
             while True:
-                turn = await thread.turn(prompt, effort=ReasoningEffort(ctx.effort) if ctx.effort else None)
-                delivery = asyncio.create_task(steer_messages(turn, ctx.user_messages)) if ctx.user_messages else None
+                stream = getattr(ctx, "observation_stream", None)
+                if stream and stream.task:
+                    stream.response_finished()
+                # Bound the start RPC as well; a failed start has unknown outcome
+                # and therefore must not be blindly resubmitted.
+                turn = await asyncio.wait_for(
+                    thread.turn(await prepare_input(prompt), effort=ReasoningEffort(ctx.effort) if ctx.effort else None),
+                    timeout=cfg.codex_idle_timeout_s)
+                watchdog = CodexWatchdog(cfg.codex_idle_timeout_s, ctx.timeout, motion_stream=stream)
+                idle_timeout = False
+                events = watchdog.events(turn, sink)
+                input_lock = asyncio.Lock()
+                delivery = asyncio.create_task(steer_messages(turn, ctx.user_messages, prepare_input, input_lock=input_lock)) if ctx.user_messages else None
+                stream = getattr(ctx, "observation_stream", None)
+                live_delivery = asyncio.create_task(stream.steer(turn, input_lock=input_lock)) if stream and stream.task else None
                 try:
                     with (ctx.workdir / "raw.jsonl").open("a") as raw:
-                        async for event in turn.stream():
+                        async for event in events:
                             if event.method.endswith("/delta") or event.method.endswith("Delta"):
                                 sink.mark_first_stream_delta(event.method)
                             payload = event.payload.model_dump(mode="json", by_alias=True) if hasattr(event.payload, "model_dump") else event.payload.params
@@ -160,6 +207,9 @@ class CodexPlannerRuntime:
                             if event.method in ("item/started", "item/completed"):
                                 item = payload.get("item", {})
                                 kind = item.get("type")
+                                if (stream and stream.task and event.method == 'item/completed'
+                                        and kind in ('mcpToolCall', 'agentMessage')):
+                                    stream.response_finished(reason=kind, item_id=item.get("id"))
                                 if kind == "mcpToolCall":
                                     if event.method == "item/started":
                                         sink.emit("tool_use", {"id": item["id"], "name": "mcp__env__" + item["tool"], "input": item["arguments"]})
@@ -167,6 +217,11 @@ class CodexPlannerRuntime:
                                         texts = [p["text"] for p in (item.get("result") or {}).get("content", []) if p.get("type") == "text"]
                                         sink.emit("tool_result", {"tool_use_id": item["id"], "texts": _scrub(texts),
                                                                   "is_error": bool(item.get("error") or (item.get("result") or {}).get("isError"))})
+                                        recent_tools.append({'tool': item['tool'], 'arguments': item['arguments'],
+                                                             'texts': _scrub(texts), 'error': item.get('error')})
+                                        recent_tools[:] = recent_tools[-8:]
+                                        if stream and stream.task:
+                                            stream.mark_running(texts)
                                         if item.get("error"):
                                             error = str(item["error"])
                                 elif event.method == "item/completed" and kind == "agentMessage":
@@ -177,6 +232,17 @@ class CodexPlannerRuntime:
                                 elif event.method == "item/completed" and kind == "reasoning":
                                     text = '\n'.join(item.get("summary") or [])
                                     sink.emit("thinking", {"text": text, "chars": len(text)})
+                                elif kind == 'contextCompaction':
+                                    if event.method == 'item/started':
+                                        compaction_started = time.monotonic()
+                                        sink.emit('context_compaction_start', {
+                                            'token_limit': settings.get('model_auto_compact_token_limit')})
+                                    else:
+                                        sink.emit('context_compaction', {'reason': 'sdk_history_budget',
+                                            'token_limit': settings.get('model_auto_compact_token_limit'),
+                                            'duration_s': (time.monotonic() - compaction_started
+                                                           if compaction_started is not None else None)})
+                                        compaction_started = None
                                 elif kind in ("commandExecution", "fileChange", "webSearch", "dynamicToolCall"):
                                     await turn.interrupt()
                                     raise RuntimeError("Unexpected non-navigation tool: " + str(kind))
@@ -197,13 +263,77 @@ class CodexPlannerRuntime:
                                     not sink.planner_turns.pending and not limited):
                                 limited = True
                                 await turn.interrupt()
+                except CodexIdleTimeout:
+                    idle_timeout = True
                 except asyncio.CancelledError:
-                    await asyncio.shield(turn.interrupt())
+                    try:
+                        await asyncio.wait_for(asyncio.shield(turn.interrupt()), timeout=5)
+                    except (Exception, asyncio.CancelledError):
+                        pass
                     raise
                 finally:
+                    await events.aclose()
+                    if live_delivery:
+                        live_delivery.cancel()
+                        await asyncio.gather(live_delivery, return_exceptions=True)
                     if delivery:
                         delivery.cancel()
                         await asyncio.gather(delivery, return_exceptions=True)
+                if idle_timeout:
+                    if limited or error or (sink.last_step_result or {}).get('ended'):
+                        break
+                    if watchdog.completed_response:
+                        retries = 0
+                    if watchdog.inflight:
+                        error = 'codex_idle_timeout: tool outcome unknown; recovery aborted'
+                        break
+                    if retries >= cfg.codex_recovery_max_retries:
+                        error = 'codex_idle_timeout: recovery retries exhausted'
+                        sink.emit('codex_recovery_exhausted', {'retries': retries, 'error': error})
+                        break
+                    if stream and stream.task:
+                        # A new inference must not overlap an outstanding robot
+                        # action, or override cancellation/manual takeover.
+                        from ..observations import _capture, confirm_wait_stop
+                        observation = await asyncio.to_thread(_capture, ctx)
+                        stream.accept(observation)
+                        if (observation.get('motion_active') or observation.get('cancelled')
+                                or observation.get('ended') or observation.get('locked')):
+                            error = 'codex_idle_timeout: robot is active or task revoked; recovery aborted'
+                            break
+                        await asyncio.wait_for(confirm_wait_stop(ctx, sink), timeout=cfg.go2_stop_timeout_s)
+                    retries += 1
+                    delay = min(30.0, cfg.codex_recovery_retry_delay_s * 2 ** (retries - 1))
+                    sink.emit('codex_recovery', {'thread_id': thread.id, 'turn_id': getattr(turn, 'id', None),
+                                               'attempt': retries, 'max_retries': cfg.codex_recovery_max_retries,
+                                               'delay_s': delay})
+                    await asyncio.sleep(delay)
+                    prompt = ('上一次规划响应因长时间无有效输出已中断。继续原任务，保留用户的最新要求。'
+                              '下面是最近已调用工具及返回结果；不得重放这些调用。根据最新图像、位姿和实际动作结果重新规划。\n'
+                              + json.dumps(recent_tools, ensure_ascii=False))
+                    if stream and stream.task:
+                        from ..observation_payload import observation_summary
+                        prompt += '\n最近实际动作结果：' + json.dumps(
+                            observation_summary(stream.latest, list(stream.recent_results.values())),
+                            ensure_ascii=False)
+                    terminal = None
+                    compaction_started = None
+                    continue
+                if watchdog.completed_response:
+                    retries = 0
+                if (stream and stream.task and (stream.active or stream.pending_results or stream.waiting_for_frame) and not limited and not error
+                        and terminal and terminal.get('status') == 'completed'
+                        and not (sink.last_step_result or {}).get('ended')):
+                    message = None
+                    if stream.waiting_for_frame:
+                        message = await stream.wait_for_recovery_or_message()
+                    else:
+                        await stream.next_frame()
+                    prompt = message['text'] if message else '依据最新图像和 action_id 的实际反馈继续任务；动作未结束时可以监测或抢占。'
+                    if message:
+                        ctx.user_messages.acknowledge(message)
+                    terminal = None
+                    continue
                 if (ctx.user_messages and not (sink.last_step_result or {}).get('ended')
                         and ctx.max_turns is not None and sink.planner_turns.count >= ctx.max_turns):
                     limited = True
@@ -211,6 +341,8 @@ class CodexPlannerRuntime:
                         or terminal.get('status') != 'completed'
                         or (sink.last_step_result or {}).get('ended')):
                     break
+                from ..observations import confirm_wait_stop
+                await confirm_wait_stop(ctx, sink)
                 message = await ctx.user_messages.receive(waiting=True)
                 prompt = message['text']
                 ctx.user_messages.acknowledge(message)
@@ -219,9 +351,11 @@ class CodexPlannerRuntime:
         subtype = "error_max_turns" if truncated else "success"
         if not terminal:
             error = error or "Codex stream ended without turn/completed"
-        elif terminal.get("status") != "completed" and not truncated:
+        elif terminal.get("status") != "completed" and not truncated and not error:
             error = str(terminal.get("error") or terminal.get("status"))
             subtype = "codex_error"
+        if error and error.startswith('codex_idle_timeout'):
+            subtype = 'codex_idle_timeout'
         if error and throttle_tag(error):
             error = throttle_tag(error)
         normalized = {}

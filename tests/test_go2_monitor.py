@@ -47,6 +47,21 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(state['battery_percent'], 68)
         self.assertEqual(state['battery_age_s'], 1.5)
 
+    def test_monitor_checks_image_availability_without_changing_cached_graph(self):
+        self.robot.places.associate(dict(x=0, y=0, frame_id='odom'), 42)
+        state = self.wait_for_map()
+        self.assertFalse(state['places'][0]['has_image'])
+        self.assertFalse(self.robot.observe_node()['places'][0]['has_image'])
+        cached = self.robot.monitor_cache[3]['places'][0]
+        self.assertTrue(cached['has_image'])
+        image = Path(self.robot.evidence_directory.name) / '42.png'
+        Image.new('RGB', (2, 2)).save(image)
+        self.robot.pinned_evidence[42] = dict(location=image)
+        self.assertTrue(self.robot.monitor('task1', image=False)['places'][0]['has_image'])
+        self.assertTrue(self.robot.observe_node()['places'][0]['has_image'])
+        image.unlink()
+        self.assertFalse(self.robot.monitor('task1', image=False)['places'][0]['has_image'])
+
     def wait_for_map(self):
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
@@ -112,7 +127,7 @@ class MonitorTests(unittest.TestCase):
         self.sdk.capture_since = Mock(return_value=dict(next_cursor=6, samples=[dict(kind='state')]))
         keyframe = Path(self.robot.evidence_directory.name) / '0.png'
         Image.new('RGB', (2, 2)).save(keyframe)
-        self.robot.evidence.append(dict(location=keyframe))
+        self.robot.evidence[0] = dict(location=keyframe)
         self.robot.places.associate(dict(x=0, y=0, frame_id='odom'), 0)
         self.wait_for_map()
         server=make_server(self.robot,'127.0.0.1',0)

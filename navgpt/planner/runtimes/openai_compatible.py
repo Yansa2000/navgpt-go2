@@ -101,13 +101,18 @@ def tool_content(result, image_max_edge):
     return texts, visual
 
 
-def trim_old_images(messages):
-    """Keep only the newest visual batch; never discard tool-call/result pairs."""
-    for message in messages:
-        if isinstance(message.get("content"), list):
-            message["content"] = [b if b.get("type") != "image_url" else
-                                  {"type": "text", "text": "[Earlier image omitted; see recorded frames.]"}
-                                  for b in message["content"]]
+def trim_old_images(messages, keep_images=0):
+    """Bound image history without discarding tool-call/result pairs."""
+    remaining = keep_images
+    for message in reversed(messages):
+        if isinstance(message.get('content'), list):
+            for index in range(len(message['content']) - 1, -1, -1):
+                block = message['content'][index]
+                if block.get('type') == 'image_url':
+                    if remaining:
+                        remaining -= 1
+                    else:
+                        message['content'][index] = {'type': 'text', 'text': '[Earlier image omitted; keyframes retained at annotated nodes.]'}
 
 
 def visual_batch(visual, call_id):
@@ -156,7 +161,9 @@ class OpenAICompatiblePlannerRuntime:
 
     async def run(self, ctx, sink):
         try:
-            return await self._run(ctx, sink)
+            from ..observations import MotionObservationStream
+            async with MotionObservationStream(ctx, sink):
+                return await self._run(ctx, sink)
         except Exception as exc:
             # anyio task groups can wrap the useful provider/MCP error.
             while getattr(exc, "exceptions", None):
@@ -197,6 +204,27 @@ class OpenAICompatiblePlannerRuntime:
                                 while (message := ctx.user_messages.poll()) is not None:
                                     messages.append({'role': 'user', 'content': message['text']})
                                     ctx.user_messages.acknowledge(message)
+                            # Tool images already supply the next decision. Add a cached
+                            # current view for startup or a new user message without one.
+                            from ..observations import prompt_blocks, enabled as automatic_images
+                            last = messages[-1]
+                            has_image = (isinstance(last.get('content'), list) and
+                                         any(b.get('type') == 'image_url' for b in last['content']))
+                            stream = getattr(ctx, 'observation_stream', None)
+                            if automatic_images(ctx) and (not has_image or (stream and stream.task and stream.pending_results)) and not (sink.last_step_result or {}).get('ended'):
+                                initial = not any(m.get('role') == 'assistant' for m in messages)
+                                text = ('\n'.join(m['content'] for m in messages[1:]
+                                                 if isinstance(m.get('content'), str))
+                                        if initial else '当前环境自动更新。')
+                                visual = await prompt_blocks(ctx, text, sink)
+                                trim_old_images(messages, max(0, cfg.go2_planner_history_images - 1) if cfg.platform == "go2" else 0)
+                                if initial:
+                                    # Keep the initial multimodal prompt inside the pinned
+                                    # task prefix; history compaction expects complete
+                                    # assistant/tool exchanges after that prefix.
+                                    messages[1:] = [{'role': 'user', 'content': visual}]
+                                else:
+                                    messages.append({'role': 'user', 'content': visual})
                             event = context.compact(messages, tools)
                             if event is not None:
                                 sink.emit("context_compaction", event)
@@ -208,7 +236,7 @@ class OpenAICompatiblePlannerRuntime:
                                            "temperature": cfg.temperature, **cfg.extra_body}
                                 if ctx.effort:
                                     payload["reasoning_effort"] = ctx.effort
-                                request_id = sink.record_planner_input(payload, attempt=attempt + 1, save_images=cfg.live)
+                                request_id = sink.record_planner_input(payload, attempt=attempt + 1, save_images=cfg.live and cfg.platform != "go2")
                                 request_span = Span("planner.request", "chat_completions",
                                                     streaming=False, first_token_s=None)
                                 # EventSink's response window envelopes this HTTP
@@ -290,11 +318,23 @@ class OpenAICompatiblePlannerRuntime:
                             if cfg.platform == "go2" and (sink.last_step_result or {}).get("episode_over"):
                                 return SessionOutcome(turns=sink.planner_turns.count, usage=usage, subtype="success",
                                                       extra={"turn_unit": TURN_UNIT})
+                            if not calls and stream and stream.task and (stream.active or stream.pending_results or stream.waiting_for_frame):
+                                messages.append({'role': 'assistant', 'content': msg.get('content') or '继续监测当前动作。'})
+                                if stream.waiting_for_frame:
+                                    message = await stream.wait_for_recovery_or_message()
+                                    if message:
+                                        messages.append({'role': 'user', 'content': message['text']})
+                                        ctx.user_messages.acknowledge(message)
+                                else:
+                                    await stream.next_delivery()
+                                continue
                             if not calls:
                                 if ctx.user_messages and not (sink.last_step_result or {}).get('ended'):
                                     if ctx.max_turns is not None and response_index + 1 >= ctx.max_turns:
                                         return SessionOutcome(turns=sink.planner_turns.count, usage=usage, subtype='error_max_turns')
                                     messages.append({'role': 'assistant', 'content': msg.get('content') or ''})
+                                    from ..observations import confirm_wait_stop
+                                    await confirm_wait_stop(ctx, sink)
                                     message = await ctx.user_messages.receive(waiting=True)
                                     messages.append({'role': 'user', 'content': message['text']})
                                     ctx.user_messages.acknowledge(message)
@@ -321,11 +361,16 @@ class OpenAICompatiblePlannerRuntime:
                                 read_timeout_seconds=timedelta(seconds=ctx.timeout))
                             texts, visual = tool_content(result, cfg.image_max_edge)
                             sink.emit("tool_result", {"tool_use_id": call["id"], "texts": texts, "is_error": result.isError})
+                            if stream and stream.task:
+                                stream.mark_running(texts)
                             messages.append({"role": "tool", "tool_call_id": call["id"],
                                              "content": "\n".join(texts) or "Observation images follow."})
                             if any(b["type"] == "image_url" for b in visual):
-                                trim_old_images(messages)
+                                count_images = sum(b["type"] == "image_url" for b in visual)
+                                trim_old_images(messages, max(0, cfg.go2_planner_history_images - count_images) if cfg.platform == "go2" else 0)
                                 messages.append({"role": "user", "content": visual_batch(visual, call['id'])})
+                                if cfg.platform == "go2":
+                                    trim_old_images(messages, cfg.go2_planner_history_images)
                             if cfg.platform != "go2" and (sink.last_step_result or {}).get("episode_over"):
                                 return SessionOutcome(turns=sink.planner_turns.count, usage=usage,
                                                       subtype="success", extra={"turn_unit": TURN_UNIT})

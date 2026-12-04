@@ -43,13 +43,7 @@ def main():
         encoded = BytesIO()
         with Image.open(BytesIO(data)) as image:
             image.convert('RGB').save(encoded, format='JPEG', quality=88)
-        filename = f'obs_{observations:04d}_step000.jpg'
-        save_frame(live / filename, encoded.getvalue())
         save_frame(live / 'latest.jpg', encoded.getvalue())
-        with (live / 'frames.jsonl').open('a') as log:
-            log.write(json.dumps(dict(obs=observations, file=filename, step=0, tool=name,
-                                      call=counts[name], label=name, kind='view',
-                                      t=round(time.monotonic()-started, 1))) + '\n')
 
     register(server, call, enter, frame, enable_vla=os.environ.get('NAVGPT_CONDITION') == 'go2_vla')
     server.run()

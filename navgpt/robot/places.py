@@ -1,4 +1,4 @@
-"""Task-local walked paths, simulation-compatible labels, and recorded routes."""
+"""Session-local walked paths, simulation-compatible labels, and recorded routes."""
 from dataclasses import asdict
 import math
 import re
@@ -165,10 +165,10 @@ class Places:
     def listing(self, *, include_evidence=False):
         return self._listing(*self.snapshot(), include_evidence=include_evidence)
 
-    def page(self, offset=0):
+    def page(self, offset=0, *, include_evidence=False):
         if type(offset) is not int or offset < 0:
             raise ValueError('offset must be a nonnegative integer')
-        listing = self.listing()
+        listing = self.listing(include_evidence=include_evidence)
         places = listing['places']
         listing['places'] = places[offset:offset + PLACE_PAGE_SIZE]
         listing.update(places_total=len(places), places_offset=offset,
@@ -306,7 +306,8 @@ class Places:
             return None  # A distant view is not evidence of this sparse place.
         with self.lock:
             old = self.frames.get(node['id'])
-            if old is None or gap<old['distance']:
+            # A turn keeps its first paired view, including on later revisits.
+            if old is None or (node['kind'] != 'turn' and gap<old['distance']):
                 self.frames[node['id']] = dict(index=evidence_index,distance=gap)
                 self.monitor_revision += 1
         return node['id']

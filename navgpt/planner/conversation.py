@@ -73,12 +73,28 @@ class ConversationInbox:
             await asyncio.sleep(.1)
 
 
-async def steer_messages(turn, inbox):
+async def steer_messages(turn, inbox, prepare=None, *, input_lock=None):
     """Leave unacknowledged input durable if a turn completes during steering."""
+    lock = input_lock if input_lock is not None else asyncio.Lock()
     while True:
         message = await inbox.receive()
         try:
-            await turn.steer(message['text'])
+            async with lock:
+                prompt = await prepare(message['text']) if prepare else message['text']
+                metadata = {'turn_id': getattr(turn, 'id', None), 'source': 'user',
+                            'message_id': message.get('id')}
+                started = time.monotonic()
+                inbox.sink.emit('codex_steer_started', metadata)
+                try:
+                    await turn.steer(prompt)
+                except asyncio.CancelledError:
+                    inbox.sink.emit('codex_steer_cancelled', dict(metadata, duration_s=time.monotonic() - started))
+                    raise
+                except Exception as exc:
+                    inbox.sink.emit('codex_steer_failed', dict(metadata, duration_s=time.monotonic() - started,
+                                                            error=f'{type(exc).__name__}: {exc}'))
+                    raise
+                inbox.sink.emit('codex_steer_ack', dict(metadata, duration_s=time.monotonic() - started))
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -87,9 +103,10 @@ async def steer_messages(turn, inbox):
         inbox.acknowledge(message)
 
 
-async def forward_queries(client, inbox, queued):
+async def forward_queries(client, inbox, queued, prepare=None):
     while True:
         message = await inbox.receive()
-        await client.query(message['text'])
+        prompt = await prepare(message['text']) if prepare else message['text']
+        await client.query(prompt)
         inbox.acknowledge(message)
         queued.append(message['id'])

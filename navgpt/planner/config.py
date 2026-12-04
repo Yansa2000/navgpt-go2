@@ -42,6 +42,10 @@ class RunConfig:
     robot_config_digest: str = ""
     go2_tool_timeout_s: float = 660
     go2_stop_timeout_s: float = 25
+    go2_observation_hz: float = 1.0
+    go2_observation_window_frames: int = 16
+    go2_observation_min_interval_s: float = 3.0
+    go2_planner_history_images: int = 4
     go2_vla_enabled: bool = False
     go2_vla_options: dict = field(default_factory=dict)
     go2_vla_scale: list = field(default_factory=list)
@@ -64,6 +68,10 @@ class RunConfig:
     temperature: float = 0.2
     image_max_edge: int = 448
     context_budget_tokens: int = 48000
+    codex_idle_timeout_s: float = 20.0
+    codex_recovery_max_retries: int = 5
+    codex_recovery_retry_delay_s: float = 1.0
+    codex_auto_compact_tokens: int = 96000
     context_recent_turns: int = 6
     context_memory_chars: int = 12000
     require_dense_gt: bool = True

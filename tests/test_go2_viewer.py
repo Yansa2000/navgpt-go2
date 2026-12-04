@@ -335,7 +335,7 @@ class Go2ViewerTests(unittest.TestCase):
     def test_recorder_archives_each_current_keyframe_once(self):
         cfg = SimpleNamespace(env_url='http://robot:9300', live=True)
         state, frame = Mock(), Mock()
-        state.json.side_effect = lambda: dict(task_id='task1', places=[dict(id=0, observation_id=3)])
+        state.json.side_effect = lambda: dict(task_id='task1', places=[dict(id=0, kind='start', observation_id=3)])
         frame.content = b'\x89PNG\r\n\x1a\nexample'
         with patch.object(monitor.requests, 'get', side_effect=[state, frame, state]) as get:
             asyncio.run(monitor.record_once(cfg, self.directory, 'task1'))
@@ -343,6 +343,41 @@ class Go2ViewerTests(unittest.TestCase):
         self.assertEqual(get.call_args_list[1].args, ('http://robot:9300/monitor/keyframe',))
         self.assertEqual(get.call_args_list[1].kwargs['params'], dict(task_id='task1', observation_id=3))
         self.assertEqual((self.directory/'keyframe_3.png').read_bytes(), frame.content)
+
+    def test_recorder_retries_unnamed_turn_frame_and_archives_once(self):
+        cfg = SimpleNamespace(env_url='http://robot:9300', live=False)
+        places = [dict(id=1, kind='turn', name=None, observation_id=261)]
+        frame = Mock(content=b'\x89PNG\r\n\x1a\nturn')
+        with patch.object(monitor.requests, 'get', side_effect=[OSError('offline'), frame]) as get:
+            for _ in range(3):
+                monitor.archive_keyframes(cfg, self.directory, 'task1', places)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual((self.directory/'keyframe_261.png').read_bytes(), frame.content)
+
+    def test_session_history_retains_maps_and_keyframes_after_next_instruction(self):
+        cfg = SimpleNamespace(robot_instruction='第一轮巡逻')
+        old = dict(task_id='old', places=[dict(id=0, xy=[0, 0], observation_id=7)],
+                   trajectory=[[0, 0], [2, 1]], pose=dict(x=2, y=1, yaw=0), recorded_at=1)
+        (self.directory/'keyframe_7.png').write_bytes(b'old frame')
+        monitor.archive_map(cfg, self.directory, old)
+        self.meta['instruction_round'] = 1
+        (self.directory/'task.json').write_text(json.dumps(self.meta))
+        # Polling the old task while awaiting a new instruction keeps its round.
+        monitor.archive_map(cfg, self.directory, old)
+        current = dict(task_id='new', places=[dict(id=0, xy=[0, 0], observation_id=8)],
+                       trajectory=[[0, 0]], recorded_at=2)
+        cfg.robot_instruction = '第二轮巡逻'
+        monitor.archive_map(cfg, self.directory, current)
+        (self.directory/'monitor.json').write_text(json.dumps(current))
+        data = go2view.load_data(self.directory)
+        self.assertEqual(data['state']['task_id'], 'new')
+        self.assertEqual(len(data['history']), 1)
+        history = data['history'][0]
+        self.assertEqual(history['instruction_round'], 0)
+        self.assertEqual(history['instruction'], '第一轮巡逻')
+        self.assertEqual(history['state']['trajectory'], old['trajectory'])
+        self.assertEqual(history['state']['places'][0]['keyframe'], 'keyframe_7.png')
+        self.assertEqual(go2view.load_data(self.directory)['history'], data['history'])
 
     @unittest.skipUnless(shutil.which('node'),'requires Node for browser script checks')
     def test_browser_script_renders_tools_map_frame_and_pause(self):
@@ -397,6 +432,18 @@ setImmediate(async()=>{
  assert.ok(elements.gdetail.textContent.includes('navigate_relative'));
  elements.gpause.onclick();assert.equal(elements.gpause.textContent,'恢复刷新');
  elements.gnodes.children[0].onclick();assert.ok(elements.gnode.textContent.includes('地点 0'));
+ assert.equal(elements.gkeyframe.src,'run/go2/task/task1/keyframe/keyframe_4.png');
+ state.history=[{task_id:'old',instruction_round:0,instruction:'历史巡逻',state:{places:[{id:0,xy:[4,4],kind:'turn',keyframe:'keyframe_7.png'}],trajectory:[[0,0],[4,4]]}}];
+ await schedule();
+ elements['gmap-history'].onchange({currentTarget:{value:'old'}});
+ elements.gnodes.children[0].onclick();
+ assert.equal(elements.gkeyframe.src,'run/go2/task/task1/keyframe/keyframe_7.png');
+ assert.match(elements['gmap-instruction'].textContent,/历史巡逻/);
+ await schedule();
+ assert.equal(elements['gmap-history'].value,'old');
+ assert.equal(elements.gkeyframe.src,'run/go2/task/task1/keyframe/keyframe_7.png');
+ elements['gmap-history'].onchange({currentTarget:{value:''}});
+ elements.gnodes.children[0].onclick();
  assert.equal(elements.gkeyframe.src,'run/go2/task/task1/keyframe/keyframe_4.png');
  assert.ok(schedule);assert.equal(elements.gerror.textContent,'');
  elements.gpause.onclick();

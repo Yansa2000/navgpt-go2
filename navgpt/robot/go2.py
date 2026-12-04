@@ -9,7 +9,8 @@ from .avoidance import AvoidanceMotion, MAX_LATERAL_SPEED_MPS, MAX_REVERSE_SPEED
 from .sensors import ClockMapper, OdometryNotReady, RGBDNotReady, SDKOdometry
 from .config import sdk_status_ready
 from .clearance import forward_clearance
-from .policy import bounded_lock, move_timeout_s, stop_rpc_timeout_s
+from .policy import bounded_lock, move_timeout_s, stop_rpc_timeout_s, stop_budget_s
+from .progress import TranslationStallDetector
 
 
 def angle(value):
@@ -204,6 +205,9 @@ class Controller:
         self.sdk, self.sensors, self.cfg = sdk, sensors, config
         self.lease = threading.Lock()
         self.commands = threading.Lock()
+        self.relative_requests = threading.Lock()
+        self.relative_revision = 0
+        self.superseded = threading.Event()
         self.cancelled = threading.Event()
         self.cancel_reason = None
         self.locked = False
@@ -240,8 +244,6 @@ class Controller:
             self.takeover_reason = reason
             self.cancelled.set()
             self.locked = True
-            if self.places:
-                self.places.invalidate(reason)
             if first:
                 self.last_stop = dict(stop_confirmed=False, reason='takeover stop in progress')
                 self.takeover_stop = threading.Thread(target=self.stop, daemon=True)
@@ -269,6 +271,7 @@ class Controller:
             self.heartbeat()
             self.cancel_reason = None
             self.cancelled.clear()
+            self.superseded.clear()
 
     def heartbeat(self):
         self.last_heartbeat = time.monotonic()
@@ -277,8 +280,6 @@ class Controller:
         if cancel:
             self.cancel_reason = self.cancel_reason or cancel_reason
             self.cancelled.set()
-            if self.places:
-                self.places.invalidate(self.takeover_reason or self.cancel_reason or 'task cancelled or ended')
         # Cancellation precedes bounded command serialization.
         issued = time.monotonic()
         try:
@@ -340,6 +341,8 @@ class Controller:
         return self.stop()
 
     def _check_motion(self, deadline, waiting_reason=None):
+        if self.superseded.is_set():
+            raise InterruptedError("superseded by a newer navigate_relative request")
         if self.cancelled.is_set() or self.ended:
             raise InterruptedError(self.takeover_reason or self.cancel_reason or 'motion cancelled')
         if self.locked:
@@ -364,12 +367,12 @@ class Controller:
             raise InterruptedError('Planner heartbeat timeout')
 
     def check(self, deadline, frame_id=None):
-        paused_at = stopped_at = waiting_reason = None
+        paused_at = stopped_at = waiting_reason = waiting_error = None
         try:
             while True:
                 self._check_motion(deadline, waiting_reason)
                 if paused_at is not None and time.monotonic() >= recovery_deadline:
-                    raise RuntimeError('feedback recovery timeout: ' + waiting_reason)
+                    raise type(waiting_error)('feedback recovery timeout: ' + waiting_reason)
                 try:
                     frame, pose = self._fresh_motion_feedback()
                     if (stopped_at is not None and not self._depth_sampled_after(frame, stopped_at)):
@@ -379,6 +382,7 @@ class Controller:
                     if isinstance(exc, OdometryNotReady) and not self.wait_for_ssh_pose:
                         raise
                     waiting_reason = str(exc)
+                    waiting_error = exc
                     if stopped_at is None:
                         paused_at = time.monotonic()
                         recovery_deadline = min(deadline, paused_at + self.cfg['feedback_recovery_timeout_s'])
@@ -387,7 +391,7 @@ class Controller:
                             raise RuntimeError(stopped['reason'])
                         stopped_at = time.monotonic()
                     if time.monotonic() >= recovery_deadline:
-                        raise RuntimeError('feedback recovery timeout: ' + waiting_reason)
+                        raise type(waiting_error)('feedback recovery timeout: ' + waiting_reason)
                     self.cancelled.wait(min(self.cfg['period_s'], max(0., recovery_deadline-time.monotonic())))
         finally:
             if paused_at is not None:
@@ -459,11 +463,13 @@ class Controller:
                           if deadline is not None else move_timeout_s(self.cfg)):
             if deadline is not None and time.monotonic() >= deadline:
                 raise RuntimeError('action timeout')
+            if self.superseded.is_set():
+                raise InterruptedError("superseded by a newer navigate_relative request")
             if self.cancelled.is_set() or self.locked or self.ended or (
                     hasattr(self.sdk, 'takeover') and self.sdk.takeover.is_set()):
                 raise InterruptedError(self.takeover_reason or self.cancel_reason or 'motion cancelled or locked')
             state = self.sdk.snapshot()
-            fields = ('sampled_monotonic', 'position', 'velocity', 'yaw_speed',
+            fields = ('sampled_monotonic', 'received', 'position', 'velocity', 'yaw_speed',
                       'mode', 'gait_type', 'error_code')
             feedback = {key: state.get(key) for key in fields} if state else None
             record = dict(sent_monotonic=time.monotonic(), vx=vx, vyaw=yaw,
@@ -512,8 +518,6 @@ class Controller:
         with self.takeover_lock:
             completion = self.completed or not self.cancelled.is_set()
             self.cancelled.set()
-            if self.places:
-                self.places.invalidate(self.takeover_reason or 'task cancelled or ended')
         stopped = self.stop()
         with self.takeover_lock:
             if stopped["stop_confirmed"] and not self.takeover_reason:
@@ -554,11 +558,15 @@ class Controller:
                 progress_timeout = self.cfg['turn_no_progress_timeout_s']
                 progress_epsilon = math.radians(self.cfg.get('turn_progress_min_deg', 2.0))
             else:
-                progress_timeout = self.cfg.get('no_progress_timeout_s')
-                progress_epsilon = self.cfg.get('progress_epsilon', 0.04)
+                progress_timeout = None
+            stall_detector = TranslationStallDetector(self.cfg) if phase == 'forward' else None
+            feedback_pause = self.feedback_pause_s
             progress_at, progress_remaining = None, None
             while True:
                 frame, pose = self.check(deadline, start.frame_id)
+                if stall_detector is not None and self.feedback_pause_s != feedback_pause:
+                    stall_detector = TranslationStallDetector(self.cfg)
+                    feedback_pause = self.feedback_pause_s
                 if path_points and len(path_points)>1:
                     from .places import point_distance, xy
                     if min(point_distance(xy(pose),a,b) for a,b in zip(path_points,path_points[1:])) > lateral_tolerance:
@@ -609,12 +617,8 @@ class Controller:
                         progress_at, progress_remaining = now, remaining
                     elif now - progress_at >= progress_timeout:
                         self.no_progress_count += 1
-                        if phase == 'turn':
-                            raise TurnProgressTimeout(f'no turn progress for {progress_timeout:g}s '
-                                                      f'(remaining angle {math.degrees(remaining):.2f}deg)')
-                        raise TranslationProgressTimeout(
-                            f'no forward progress for {progress_timeout:g}s '
-                            f'(projected distance {travelled:.3f}m, remaining {remaining:.3f}m)')
+                        raise TurnProgressTimeout(f'no turn progress for {progress_timeout:g}s '
+                                                  f'(remaining angle {math.degrees(remaining):.2f}deg)')
                 diagnostics = None
                 if phase == 'turn' and self.cfg.get('turn_diagnostics', False):
                     diagnostics = dict(
@@ -625,6 +629,12 @@ class Controller:
                 self.send(vx, yaw, control=dict(
                     phase=phase, remaining=remaining, heading_error_rad=error),
                     turn_diagnostics=diagnostics, deadline=deadline)
+                if stall_detector is not None and stall_detector.observe(self.moves[-1], pose):
+                    self.no_progress_count += 1
+                    raise TranslationProgressTimeout(
+                        f'no forward progress after {stall_detector.count} similar commands with '
+                        f'measured {stall_detector.speed_source} speed <= {stall_detector.speed_epsilon:g}m/s '
+                        f'(remaining {remaining:.3f}m)')
                 self.cancelled.wait(self.cfg['period_s'])
             stopped = self.motion_stop(deadline)
             if stopped['stop_confirmed'] is False:
@@ -650,8 +660,8 @@ class Controller:
         speed_limit = min(self.cfg.get('max_lateral_velocity_mps', MAX_LATERAL_SPEED_MPS), self.cfg['max_velocity_mps'])
         min_speed = self.cfg.get('min_lateral_velocity_mps', .10)
         direction = math.copysign(1., lateral_m)
-        progress_timeout = self.cfg.get('no_progress_timeout_s')
-        progress_at, progress_remaining = None, abs(lateral_m)
+        stall_detector = TranslationStallDetector(self.cfg)
+        feedback_pause = self.feedback_pause_s
 
         def remaining_at(pose):
             forward, lateral = body_displacement(start, pose)
@@ -663,18 +673,20 @@ class Controller:
 
         while True:
             _, pose = self.check(deadline, start.frame_id)
+            if self.feedback_pause_s != feedback_pause:
+                stall_detector = TranslationStallDetector(self.cfg)
+                feedback_pause = self.feedback_pause_s
             remaining = remaining_at(pose)
             if remaining <= tolerance:
                 break
-            now = time.monotonic() - self.feedback_pause_s
-            if progress_at is None or progress_remaining - remaining >= tolerance:
-                progress_at, progress_remaining = now, remaining
-            elif progress_timeout is not None and now - progress_at >= progress_timeout:
-                self.no_progress_count += 1
-                raise TranslationProgressTimeout(
-                    f'no lateral progress for {progress_timeout:g}s (remaining {remaining:.3f}m)')
             speed = min(speed_limit, max(min_speed, self.cfg.get('position_gain', 1.) * remaining))
             self.send(0., 0., control=dict(phase='lateral', remaining=remaining), vy=direction * speed, deadline=deadline)
+            if stall_detector.observe(self.moves[-1], pose):
+                self.no_progress_count += 1
+                raise TranslationProgressTimeout(
+                    f'no lateral progress after {stall_detector.count} similar commands with '
+                    f'measured {stall_detector.speed_source} speed <= {stall_detector.speed_epsilon:g}m/s '
+                    f'(remaining {remaining:.3f}m)')
             self.cancelled.wait(self.cfg['period_s'])
 
         stopped = self.motion_stop(deadline)
@@ -690,22 +702,32 @@ class Controller:
         with self.places.lock:
             self.places.require_valid()
             first = self.places.break_indices[-1] if self.places.break_indices else 0
-            points = [(start.x, start.y)]
+            origin_tolerance = min(.08, self.cfg['lateral_tolerance_m'])
+            sector_limit = math.radians(30)
             covered = 0.
             for index in range(len(self.places.path) - 1, first - 1, -1):
                 pose = self.places.path[index]
                 if pose.received > start.received:
                     continue
-                forward, lateral = body_displacement(start, pose)
-                if (pose.frame_id != start.frame_id or abs(angle(pose.yaw - start.yaw)) > math.radians(15)
-                        or abs(lateral) > min(.08, self.cfg['lateral_tolerance_m'])):
+                if pose.frame_id != start.frame_id:
                     break
-                if -forward > covered:
-                    covered = -forward
-                    points.append((pose.x, pose.y))
+                forward, lateral = body_displacement(start, pose)
+                # Stationary heading changes do not erase spatial coverage.
+                # Outside the origin's odometry tolerance, require a continuous
+                # historical approach in the +/-30 degree rear sector.
+                if math.hypot(forward, lateral) <= origin_tolerance:
+                    continue
+                backward = -forward
+                if backward <= 0 or math.atan2(abs(lateral), backward) > sector_limit + 1e-9:
+                    break
+                if backward > covered:
+                    covered = backward
                     if covered >= distance:
-                        return points
-        raise BlockingIOError('reverse distance is not covered by a straight, heading-aligned recorded path')
+                        # Authorization uses the historical sector; execute a
+                        # straight reverse at the current heading, without turns.
+                        return [(start.x, start.y),
+                                (start.x-distance*math.cos(start.yaw), start.y-distance*math.sin(start.yaw))]
+        raise BlockingIOError('reverse distance is not covered by a continuous recorded path within the +/-30deg rear sector')
 
     def follow_path(self, make_plan):
         """Follow recorded geometry using the same lease, controller and stop confirmation."""
@@ -728,6 +750,8 @@ class Controller:
             plan = make_plan()
             points = plan.pop('points')
             goal = plan.pop('goal')
+            from .places import compact_trajectory
+            result.update(planned_trajectory=compact_trajectory(points), target_xy=list(goal))
             returning_to_start = plan.get('went_to_place') == 0
             arrival_tolerance = plan.get('arrival_tolerance_m', self.cfg['position_tolerance_m'])
             result.update(plan)
@@ -763,6 +787,7 @@ class Controller:
                     covered += step
                     end += 1
                 target = points[end]
+                result['next_waypoint'] = list(target)
                 tolerance = arrival_tolerance if end == len(points) - 1 else self.cfg['position_tolerance_m']
                 while True:
                     _,pose = self.check(deadline,start.frame_id)
@@ -787,6 +812,8 @@ class Controller:
             result.update(status='blocked',reason=str(exc))
         except TranslationProgressTimeout as exc:
             result.update(status='failed', reason=str(exc), stalled=True)
+        except RGBDNotReady as exc:
+            result.update(status='failed', reason=str(exc), waiting_for_observation=True)
         except Exception as exc:
             result.update(status='failed',reason=str(exc))
         finally:
@@ -822,60 +849,87 @@ class Controller:
             self.lease.release()
         return result
 
-    def execute(self, turn_deg=0, distance_m=0, scan=False, capture=None, actions=None, *, lateral_m=0.):
+    def _acquire_relative_motion(self):
+        """Latest relative request wins; never resume an interrupted action."""
+        reason = 'superseded by a newer navigate_relative request'
+        with self.relative_requests:
+            self.relative_revision += 1
+            revision = self.relative_revision
+            acquired = self.lease.acquire(blocking=False)
+            if acquired:
+                interrupted = self.superseded.is_set()
+            else:
+                self.superseded.set()
+                interrupted = True
+        deadline = time.monotonic() + stop_budget_s(self.cfg)
+        if not acquired:
+            while True:
+                with self.relative_requests:
+                    if revision != self.relative_revision:
+                        return dict(status='cancelled', reason=reason)
+                    if self.cancelled.is_set() or self.ended:
+                        return dict(status='cancelled', reason=self.takeover_reason or self.cancel_reason or 'task cancelled or ended')
+                    if self.locked:
+                        return dict(status='failed', **self.last_stop)
+                    if self.lease.acquire(blocking=False):
+                        acquired = True
+                        break
+                if time.monotonic() >= deadline:
+                    return dict(status='failed', reason='timed out waiting for previous action to stop')
+                self.cancelled.wait(self.cfg['period_s'])
+        if interrupted:
+            stopped = self.stop()
+            if not stopped['stop_confirmed']:
+                self.lease.release()
+                return dict(status='failed', stop_reason=stopped['reason'], **stopped)
+        with self.relative_requests:
+            if revision != self.relative_revision:
+                self.lease.release()
+                return dict(status='cancelled', reason=reason)
+            self.superseded.clear()
+        return None
+
+    def execute(self, turn_deg=0, distance_m=0, scan=False, capture=None, *, lateral_m=0.):
         if (any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
                 for v in (turn_deg, distance_m)) or abs(turn_deg) > 360):
             raise ValueError('finite turn within +/-360 degrees and finite distance required')
-        if distance_m < 0 and (turn_deg or scan or actions is not None):
+        if scan and (not turn_deg or distance_m):
+            raise ValueError('scan requires a nonzero turn_deg and zero distance_m')
+        if distance_m < 0 and (turn_deg or scan):
             raise ValueError('reverse requires zero turn and a recorded path')
         max_lateral = self.cfg.get('max_lateral_distance_m', MAX_LATERAL_DISTANCE_M)
         if (isinstance(lateral_m, bool) or not isinstance(lateral_m, (int, float))
                 or not math.isfinite(lateral_m) or abs(lateral_m) > max_lateral):
             raise ValueError(f'lateral_m must be finite and within ±{max_lateral:g} m')
-        if lateral_m and (turn_deg or distance_m or scan or actions is not None):
+        if lateral_m and (turn_deg or distance_m or scan):
             raise ValueError('lateral movement requires zero turn and forward distance')
-        if actions is not None and (not isinstance(actions, list) or not 1 <= len(actions) <= 64
-                                    or any(type(a) is not int or a not in (0, 1, 2, 3) for a in actions)):
-            raise ValueError('actions must contain 1..64 integers: 0 STOP/end, 1 forward, 2 left, 3 right')
-        if actions is not None and actions[0] == 0:
-            # STOP must bypass the motion lease, like cancel_motion/terminate_episode.
-            stopped = self.terminate()
-            return dict(stopped, status='succeeded' if stopped['stop_confirmed'] else 'failed',
-                        actions_executed=[0], primitive_step_m=self.cfg['primitive_step_m'],
-                        primitive_turn_deg=self.cfg['primitive_turn_deg'])
-        if not self.lease.acquire(blocking=False):
-            return dict(status='failed', reason='another motion is active')
+        if scan:
+            if not self.lease.acquire(blocking=False):
+                return dict(status='failed', reason='another motion is active')
+        else:
+            rejected = self._acquire_relative_motion()
+            if rejected is not None:
+                return rejected
         frames, start = [], None
         self.executed_turn = 0.0
         self.moves = []
         self.trace = []
         result = dict(status='failed', reason=None)
-        executed_actions, terminate_requested = [], False
         deadline = time.monotonic() + self.cfg["action_timeout_s"]
         try:
             if self.locked or self.ended or self.cancelled.is_set():
                 raise RuntimeError('service cancelled, ended or locked; start a new task/service')
             _, start = self.check(deadline)
-            if actions is not None:
-                for action in actions:
-                    if action == 0:
-                        terminate_requested = True
-                        executed_actions.append(0)
-                        break
-                    turn = {1: 0, 2: self.cfg['primitive_turn_deg'], 3: -self.cfg['primitive_turn_deg']}[action]
-                    if turn and not self.cfg['rotation_clearance_confirmed']:
-                        raise RuntimeError('turn requires confirmed rotation clearance')
-                    self.segment(turn, self.cfg['primitive_step_m'] if action == 1 else 0, deadline=deadline)
-                    executed_actions.append(action)
-            elif scan:
+            if scan:
                 if not self.cfg['rotation_clearance_confirmed']:
                     raise RuntimeError('scan requires configured rotation clearance in a controlled area')
-                for offset in (0, 90, 180, 270, 360):
-                    _, current = self.check(deadline, start.frame_id)
-                    delta = math.degrees(angle(start.yaw + math.radians(offset) - current.yaw))
-                    self.segment(delta, 0, deadline=deadline)
-                    if offset != 360:
-                        frames.append(capture(after=time.monotonic(), deadline=deadline))
+                # Planner chooses the signed angular limit. The camera stream
+                # supplies intermediate views without 90-degree stop/capture gates.
+                if capture is not None:
+                    frames.append(capture(after=time.monotonic(), deadline=deadline))
+                self.segment(turn_deg, 0, deadline=deadline)
+                if capture is not None:
+                    frames.append(capture(after=time.monotonic(), deadline=deadline))
             elif lateral_m:
                 self.shift_lateral(start, lateral_m, deadline)
             elif distance_m < 0:
@@ -890,6 +944,8 @@ class Controller:
                     min_target_deg = min_turn_deg + math.degrees(self.cfg['yaw_tolerance_rad'])
                     turn_deg = math.copysign(max(abs(turn_deg), min_target_deg), turn_deg)
                 self.segment(turn_deg, distance_m, deadline=deadline)
+            if self.superseded.is_set():
+                raise InterruptedError('superseded by a newer navigate_relative request')
             if self.cancelled.is_set():
                 raise InterruptedError('motion cancelled')
             result['status'] = 'succeeded'
@@ -899,25 +955,15 @@ class Controller:
             result.update(status='blocked', reason=str(exc))
         except TranslationProgressTimeout as exc:
             result.update(status='failed', reason=str(exc), stalled=True)
+        except RGBDNotReady as exc:
+            result.update(status='failed', reason=str(exc), waiting_for_observation=True)
         except Exception as exc:
             result.update(status='failed', reason=str(exc))
         finally:
-            stopped = self.stop() if terminate_requested or result.get('stalled') else self.motion_stop()
+            stopped = self.stop() if result.get('stalled') else self.motion_stop()
             result['stop_confirmed'] = stopped['stop_confirmed']
             result['stop_command_sent'] = stopped.get('stop_command_sent', stopped['stop_confirmed'])
             result['stop_reason'] = stopped['reason']
-            if actions is not None:
-                result['actions_executed'] = executed_actions
-                if terminate_requested:
-                    with self.takeover_lock:
-                        completion = not self.cancelled.is_set()
-                        self.cancelled.set()
-                        if stopped['stop_confirmed'] and not self.takeover_reason:
-                            self.ended = True
-                            self.completed = completion and not self.locked
-                result['ended'] = self.ended
-                result['primitive_step_m'] = self.cfg['primitive_step_m']
-                result['primitive_turn_deg'] = self.cfg['primitive_turn_deg']
             if result['stop_confirmed'] is False:
                 result['status'] = 'failed'
                 result['reason'] = stopped['reason']

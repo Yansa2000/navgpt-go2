@@ -241,9 +241,10 @@ async def run(adapter, cfg):
             live_dir = root if phase == 0 else root / f'frames-{phase}'
             env = mcp_env_for(cfg, live_dir if cfg.live else None, robot_task_id, cfg.robot_instruction)
             env['NAVGPT_ROBOT_TASK_ID'] = robot_task_id
+            env['NAVGPT_GO2_ARCHIVE_DIR'] = str(root)
             # All model backends share the same task and tool briefing.
             ctx = EpisodeContext(go2_briefing(cfg.robot_instruction, vla_enabled=cfg.go2_vla_enabled),
-                                 '请先调用 observe_forward()。', cfg.model, cfg.max_turns, cfg.max_budget_usd,
+                                 '根据自动提供的最新前向图和位姿开始执行任务。', cfg.model, cfg.max_turns, cfg.max_budget_usd,
                                  dict(cfg.thinking), cfg.effort, list(cfg.betas), env, workdir, cfg.go2_tool_timeout_s)
             ctx.user_messages = ConversationInbox(root, phase, sink, meta)
             meta.update(conversation_enabled=True, awaiting_user=False)
@@ -310,6 +311,9 @@ async def run(adapter, cfg):
                                         str(evaluation_error) if evaluation_error else
                                         '用户终止指令' if interrupted else reason or stopped.get('takeover_reason'),
                                         stop=stopped)
+                # Preserve each instruction's map snapshot and keyframes before
+                # rotating ownership, including after manual takeover.
+                await monitor.record_once(cfg, root, robot_task_id, capture)
 
             if not reason:
                 reason = stopped.get('takeover_reason')
@@ -389,6 +393,9 @@ async def run(adapter, cfg):
         observer.cancel()
         await asyncio.gather(observer, return_exceptions=True)
         await monitor.record_once(cfg, root, robot_task_id, capture)
+        for folder in (root, *root.glob('frames-*')):
+            for filename in ('camera.jpg', 'latest.jpg'):
+                (folder / filename).unlink(missing_ok=True)
         sink.emit('result', result)
         sink.close()
         atomic_write(root / 'result.json', json.dumps(result, indent=2, default=str).encode())

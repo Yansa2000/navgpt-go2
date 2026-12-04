@@ -23,7 +23,7 @@ POSITIVE = ('place_spacing_m', 'remote_max_age_s', 'sdk_time_latency_bound_s', '
             'odometry_max_yaw_rps', 'odometry_jump_margin_m', 'odometry_jump_margin_rad',
             'vla_request_timeout_s', 'vla_call_timeout_s', 'vla_prediction_max_age_s',
             'vla_pose_drift_m', 'vla_pose_drift_rad',
-            'primitive_step_m', 'primitive_turn_deg', 'rpc_timeout_s', 'max_velocity_mps', 'max_yaw_rps', 'period_s',
+            'rpc_timeout_s', 'max_velocity_mps', 'max_yaw_rps', 'period_s',
             'action_timeout_s', 'max_age_s', 'retrace_segment_max_m',
             'position_tolerance_m',
             'yaw_tolerance_rad', 'heading_limit_rad', 'lateral_tolerance_m',
@@ -32,20 +32,29 @@ POSITIVE = ('place_spacing_m', 'remote_max_age_s', 'sdk_time_latency_bound_s', '
             'frame_timeout_s')
 OPTIONAL_POSITIVE = {'min_lateral_velocity_mps', 'max_lateral_velocity_mps', 'max_lateral_distance_m',
                      'lateral_heading_limit_deg', 'lateral_forward_drift_m', 'lateral_position_tolerance_m',
-                     'no_progress_timeout_s', 'progress_epsilon',
-                     'start_arrival_tolerance_m'}
+                     'progress_epsilon', 'no_progress_speed_epsilon_mps', 'no_progress_command_tolerance',
+                     'start_arrival_tolerance_m', 'observation_hz', 'observation_min_interval_s'}
 CONTROL_KEYS = set(POSITIVE) | OPTIONAL_POSITIVE | {'confirm_motion_stop', 'vla_max_turn_rad',
                                      'vla_waypoint_index', 'vla_min_turn_deg', 'relative_min_turn_deg', 'turn_diagnostics',
 'rotation_clearance_confirmed', 'odometry_source',
                                      'vla_enabled', 'vla_max_cycles', 'vla_waypoint_scale',
                                      'vla_position_gain', 'vla_min_velocity_mps', 'turn_yaw_gain', 'min_turn_yaw_rps', 'position_gain', 'min_velocity_mps',
                                      'remote_topic', 'remote_takeover_key_mask', 'remote_axis_deadzone',
-                                     'place_snap_frac', 'place_max_nodes', 'require_remote_feedback'}
+                                     'place_snap_frac', 'place_max_nodes', 'require_remote_feedback', 'observation_window_frames',
+                                     'planner_history_images', 'no_progress_command_count'}
 ROBOT_KEYS = CONTROL_KEYS | {'url', 'network_interface', 'state_topic', 'camera', 'instruction', 'transport', 'ssh',
                              'sdk_ready_status_codes', 'body_dimensions_m', 'forward_clearance'}
 
 
 def validate_config(config):
+    if 'no_progress_timeout_s' in config:
+        raise ValueError('no_progress_timeout_s has been replaced by no_progress_command_count')
+    if type(config.get('no_progress_command_count', 10)) is not int or config.get('no_progress_command_count', 10) < 1:
+        raise ValueError('no_progress_command_count must be a positive integer')
+    if type(config.get('planner_history_images', 4)) is not int or not 1 <= config.get('planner_history_images', 4) <= 32:
+        raise ValueError('planner_history_images must be an integer between 1 and 32')
+    if type(config.get('observation_window_frames', 16)) is not int or config.get('observation_window_frames', 16) not in (16, 32):
+        raise ValueError('observation_window_frames must be 16 or 32')
     unknown = set(config) - ROBOT_KEYS
     if unknown:
         raise ValueError('unknown robot setting(s): ' + ', '.join(sorted(unknown)))
@@ -177,8 +186,6 @@ def validate_config(config):
             raise ValueError(f'robot.{key} plus yaw tolerance exceeds the turn limit of {math.degrees(max_turn_rad):g} degrees')
     if max(config['sdk_time_latency_bound_s'], config['camera_time_latency_bound_s']) >= config['max_age_s']:
         raise ValueError('source latency bounds must be smaller than max_age_s')
-    if config['primitive_turn_deg'] > 360:
-        raise ValueError('primitive_turn_deg must be <= 360')
     if not isinstance(config.get('rotation_clearance_confirmed'), bool):
         raise ValueError('rotation_clearance_confirmed must be boolean')
     if type(config.get('remote_takeover_key_mask')) is not int or not 1 <= config['remote_takeover_key_mask'] <= 65535:

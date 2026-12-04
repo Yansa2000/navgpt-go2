@@ -115,6 +115,7 @@ class InstructionEvaluation:
         self.ended, self.planner_success, self.judged_at, self.completion_s = False, None, None, None
         self.inference_times, self.model_times = [], []
         self.vla_requests = self.no_progress = 0
+        self.motion_actions = {}
 
     def close_window(self, now):
         if self.window_started is not None:
@@ -124,7 +125,14 @@ class InstructionEvaluation:
 
     def observe(self, kind, event):
         now = time.perf_counter()
-        if kind == 'session_inputs':
+        if kind == 'action_result':
+            action_id = event['action_id']
+            self.motion_actions[action_id] = dict(event)
+            for call in self.calls.values():
+                if call.get('action_id') == action_id:
+                    call['execution_status'] = event['status']
+                    call['failed'] = event['status'] != 'succeeded'
+        elif kind == 'session_inputs':
             self.session_inputs.append(event)
         elif kind == 'planner_input':
             self.input_evidence.append(dict(event, file='planner_inputs/' + event['request_id'] + '.json'))
@@ -162,6 +170,10 @@ class InstructionEvaluation:
                 item.get('status') in ('failed', 'blocked', 'partial', 'cancelled', 'busy') or
                 item.get('stop_confirmed') is False or item.get('arrived') is False for item in data))
             # Read top-level motion telemetry once; do not count nested summaries twice.
+            receipt = next((item for item in data if item.get('status') == 'running' and 'action_id' in item), None)
+            if receipt is not None:
+                call['action_id'] = receipt['action_id']
+                call['execution_status'] = 'running'
             motion = next((item for item in data if 'no_progress_count' in item), None)
             if motion is not None:
                 self.no_progress += motion['no_progress_count']
@@ -214,8 +226,13 @@ class InstructionEvaluation:
             entry['incomplete'] += call['duration_s'] is None
             if call['duration_s'] is not None:
                 entry['durations'].append(call['duration_s'])
-        for entry in tools.values():
+        for name, entry in tools.items():
             entry['timing'] = stats(entry.pop('durations'))
+            asynchronous = any(call.get('action_id') is not None and call['name'] == name for call in self.calls.values())
+            entry['timing_source'] = 'async_receipt' if asynchronous else 'operation_response'
+            if asynchronous:
+                entry['motion_timing'] = stats(action['finished_monotonic'] - action['started_monotonic']
+                    for action in self.motion_actions.values() if action['tool'] == name)
         exact = self.runtime == 'openai_compatible'
         requests = self.requests if exact else self.windows
         session_error = error or outcome.get('error')
@@ -241,6 +258,7 @@ class InstructionEvaluation:
                                           report_file=f'report-{self.round_number}.json'),
                     planner_requests=dict(count=len(requests), timing=stats(requests),
                                           source='http_round_trip' if exact else 'sdk_response_window'),
+                    motion_actions=list(self.motion_actions.values()),
                     vla_requests=self.vla_requests, vla_inference=stats(self.inference_times),
                     vla_model=stats(self.model_times), tools=tools, tool_calls_total=len(self.calls),
                     no_progress_count=self.no_progress, planner_tokens=tokens,

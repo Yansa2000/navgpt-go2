@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import math
+
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -38,7 +40,9 @@ KEYS = {
                 "episode_timeout_s", "max_budget_usd", "base_url", "api_key_env",
                 "request_timeout_s", "request_max_retries", "request_retry_delay_s",
                 "max_tokens", "temperature", "image_max_edge", "extra_body",
-                "context_budget_tokens", "context_recent_turns", "context_memory_chars"},
+                "context_budget_tokens", "context_recent_turns", "context_memory_chars",
+                "codex_auto_compact_tokens", "codex_idle_timeout_s",
+                "codex_recovery_max_retries", "codex_recovery_retry_delay_s"},
     "harness": {"interface", "review_every", "route_finding", "vla_steps_per_call"},
     "output": {"dir", "save_frames"},
 }
@@ -253,6 +257,10 @@ class Settings:
             if not cfg.robot_instruction.strip():
                 raise SettingsError("robot.instruction is required")
             cfg.verb_prefix = 'go2'
+            cfg.go2_observation_hz = robot.get('observation_hz', 1.0)
+            cfg.go2_observation_window_frames = robot.get('observation_window_frames', 16)
+            cfg.go2_observation_min_interval_s = robot.get('observation_min_interval_s', 3.0)
+            cfg.go2_planner_history_images = robot.get('planner_history_images', 4)
             cfg.go2_vla_enabled = robot.get('vla_enabled', False)
             if type(cfg.go2_vla_enabled) is not bool:
                 raise SettingsError('robot.vla_enabled must be boolean')
@@ -281,6 +289,23 @@ class Settings:
         cfg.model = str(planner.get("model") or (DEFAULT_CODEX_MODEL if runtime == "codex"
                                                  else DEFAULT_MODEL))
         cfg.effort = planner.get("effort")
+        cfg.context_budget_tokens = int(planner.get('context_budget_tokens', cfg.context_budget_tokens))
+        if cfg.context_budget_tokens <= 0:
+            raise SettingsError('planner.context_budget_tokens must be positive')
+        cfg.codex_auto_compact_tokens = planner.get('codex_auto_compact_tokens', cfg.codex_auto_compact_tokens)
+        if type(cfg.codex_auto_compact_tokens) is not int or cfg.codex_auto_compact_tokens <= 0:
+            raise SettingsError('planner.codex_auto_compact_tokens must be a positive integer')
+        for key in ('codex_idle_timeout_s', 'codex_recovery_retry_delay_s'):
+            value = planner.get(key, getattr(cfg, key))
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value < 0
+                    or (key == 'codex_idle_timeout_s' and value == 0)):
+                raise SettingsError(f'planner.{key} must be finite and ' +
+                                    ('positive' if key == 'codex_idle_timeout_s' else 'nonnegative'))
+            setattr(cfg, key, float(value))
+        cfg.codex_recovery_max_retries = planner.get('codex_recovery_max_retries', cfg.codex_recovery_max_retries)
+        if type(cfg.codex_recovery_max_retries) is not int or cfg.codex_recovery_max_retries < 0:
+            raise SettingsError('planner.codex_recovery_max_retries must be a nonnegative integer')
         if runtime == "openai_compatible":
             if not planner.get("model"):
                 raise SettingsError("openai_compatible requires planner.model")
@@ -292,7 +317,7 @@ class Settings:
             cfg.max_tokens = int(planner.get("max_tokens", cfg.max_tokens))
             cfg.temperature = float(planner.get("temperature", cfg.temperature))
             cfg.image_max_edge = int(planner.get("image_max_edge", cfg.image_max_edge))
-            for key in ("context_budget_tokens", "context_recent_turns", "context_memory_chars"):
+            for key in ("context_recent_turns", "context_memory_chars"):
                 setattr(cfg, key, int(planner.get(key, getattr(cfg, key))))
             cfg.extra_body = planner.get("extra_body", {})
             if not isinstance(cfg.extra_body, dict):
