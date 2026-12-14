@@ -1,0 +1,350 @@
+{
+  "scope": "审查依赖边界；尚未创建或迁移独立项目",
+  "categories": {
+    "robot_core": [
+      "navgpt/robot/__init__.py",
+      "navgpt/robot/__main__.py",
+      "navgpt/robot/api.py",
+      "navgpt/robot/avoidance.py",
+      "navgpt/robot/config.py",
+      "navgpt/robot/evaluation.py",
+      "navgpt/robot/feedback.py",
+      "navgpt/robot/go2.py",
+      "navgpt/robot/monitor.py",
+      "navgpt/robot/places.py",
+      "navgpt/robot/policy.py",
+      "navgpt/robot/sensors.py",
+      "navgpt/robot/ssh.py",
+      "navgpt/robot/ssh_camera.py",
+      "navgpt/robot/ssh_remote.py",
+      "navgpt/robot/task.py"
+    ],
+    "go2_planner": [
+      "navgpt/planner/tools/go2_mcp.py",
+      "navgpt/planner/tools/go2_tools.py",
+      "navgpt/planner/motion_status.py",
+      "navgpt/planner/observation_payload.py",
+      "navgpt/planner/go2view.py"
+    ],
+    "shared_utilities_and_providers": [
+      "navgpt/timing.py",
+      "navgpt/places.py",
+      "navgpt/planner/conversation.py",
+      "navgpt/planner/request_trace.py",
+      "navgpt/planner/turns.py",
+      "navgpt/planner/tools/frame_store.py",
+      "navgpt/planner/runtimes/codex.py",
+      "navgpt/planner/runtimes/codex_watchdog.py",
+      "navgpt/planner/runtimes/codex_pricing.py",
+      "navgpt/planner/runtimes/claude.py",
+      "navgpt/planner/runtimes/openai_compatible.py",
+      "navgpt/planner/runtimes/context.py"
+    ],
+    "extract_go2_branches": [
+      "navgpt/cli.py",
+      "navgpt/launch.py",
+      "navgpt/settings.py",
+      "navgpt/planner/config.py",
+      "navgpt/planner/runner.py",
+      "navgpt/planner/prompts.py",
+      "navgpt/planner/viewer.py"
+    ],
+    "optional_vla": [
+      "navgpt/robot/vla.py",
+      "navgpt/vla/__main__.py",
+      "navgpt/vla/api.py",
+      "navgpt/vla/agent.py",
+      "navgpt/vla/images.py",
+      "navgpt/vla/views.py",
+      "navgpt/vla/checkpoint.py",
+      "navgpt/vla/acceptance.py",
+      "navgpt/vla/prediction_queue.py",
+      "navgpt/vla/runtime/__init__.py",
+      "navgpt/vla/runtime/embodiments.py",
+      "navgpt/vla/runtime/inference.py",
+      "navgpt/vla/runtime/models/__init__.py",
+      "navgpt/vla/runtime/models/configuration_navgpt3.py",
+      "navgpt/vla/runtime/models/image_processing_navgpt3.py",
+      "navgpt/vla/runtime/models/modeling_navgpt3.py",
+      "navgpt/vla/runtime/models/processing_navgpt3.py"
+    ],
+    "robot_native_programs": [
+      "scripts/go2_pose/go2_pose.cpp",
+      "scripts/go2_pose/CMakeLists.txt",
+      "scripts/go2_pose/go2_pose_ssh.py",
+      "scripts/go2_pose/README.md",
+      "scripts/go2_camera/go2_camera.cpp",
+      "scripts/go2_camera/CMakeLists.txt"
+    ],
+    "optional_standalone_diagnostics": [
+      "navgpt/robot/ssh_capture.py",
+      "scripts/go2_control/record_remote.py",
+      "scripts/go2_control/analyze_turn.py",
+      "scripts/go2_control/build_ros_interfaces.sh"
+    ],
+    "tests": [
+      "tests/test_go2_conversation.py",
+      "tests/test_go2_evaluation.py",
+      "tests/test_go2_feedback_bridge.py",
+      "tests/test_go2_monitor.py",
+      "tests/test_go2_minimum_motion.py",
+      "tests/test_go2_motion_status.py",
+      "tests/test_go2_places.py",
+      "tests/test_go2_planner.py",
+      "tests/test_go2_review.py",
+      "tests/test_go2_robot.py",
+      "tests/test_go2_ssh.py",
+      "tests/test_go2_ssh_camera.py",
+      "tests/test_go2_streaming.py",
+      "tests/test_go2_velocity_limits.py",
+      "tests/test_go2_viewer.py",
+      "tests/go2_vla_fixtures.py",
+      "tests/test_places.py",
+      "tests/test_key_places.py",
+      "tests/test_codex_recovery.py",
+      "tests/test_codex_steer_races.py"
+    ]
+  },
+  "python_imports": {
+    "navgpt/robot/__init__.py": [],
+    "navgpt/robot/__main__.py": [
+      "navgpt/robot/api.py",
+      "navgpt/robot/config.py",
+      "navgpt/robot/go2.py",
+      "navgpt/robot/sensors.py",
+      "navgpt/robot/ssh.py",
+      "navgpt/robot/ssh_camera.py",
+      "navgpt/robot/vla.py",
+      "navgpt/settings.py"
+    ],
+    "navgpt/robot/api.py": [
+      "navgpt/planner/tools/frame_store.py",
+      "navgpt/robot/__init__.py",
+      "navgpt/robot/config.py",
+      "navgpt/robot/feedback.py",
+      "navgpt/robot/places.py",
+      "navgpt/robot/policy.py",
+      "navgpt/robot/sensors.py"
+    ],
+    "navgpt/robot/avoidance.py": [],
+    "navgpt/robot/config.py": [],
+    "navgpt/robot/evaluation.py": [
+      "navgpt/planner/go2view.py",
+      "navgpt/planner/request_trace.py",
+      "navgpt/planner/runner.py",
+      "navgpt/robot/monitor.py"
+    ],
+    "navgpt/robot/feedback.py": [
+      "navgpt/robot/places.py"
+    ],
+    "navgpt/robot/go2.py": [
+      "navgpt/robot/avoidance.py",
+      "navgpt/robot/config.py",
+      "navgpt/robot/places.py",
+      "navgpt/robot/policy.py",
+      "navgpt/robot/sensors.py"
+    ],
+    "navgpt/robot/monitor.py": [
+      "navgpt/planner/tools/frame_store.py",
+      "navgpt/timing.py"
+    ],
+    "navgpt/robot/places.py": [
+      "navgpt/places.py",
+      "navgpt/robot/policy.py"
+    ],
+    "navgpt/robot/policy.py": [
+      "navgpt/robot/avoidance.py"
+    ],
+    "navgpt/robot/sensors.py": [],
+    "navgpt/robot/ssh.py": [
+      "navgpt/robot/avoidance.py",
+      "navgpt/robot/go2.py",
+      "navgpt/robot/policy.py"
+    ],
+    "navgpt/robot/ssh_camera.py": [
+      "navgpt/robot/sensors.py",
+      "navgpt/robot/ssh.py"
+    ],
+    "navgpt/robot/ssh_remote.py": [
+      "navgpt/robot/avoidance.py"
+    ],
+    "navgpt/robot/task.py": [
+      "navgpt/cli.py",
+      "navgpt/launch.py",
+      "navgpt/planner/conversation.py",
+      "navgpt/planner/go2view.py",
+      "navgpt/planner/prompts.py",
+      "navgpt/planner/runner.py",
+      "navgpt/planner/runtimes/claude.py",
+      "navgpt/planner/runtimes/codex.py",
+      "navgpt/planner/runtimes/openai_compatible.py",
+      "navgpt/planner/turns.py",
+      "navgpt/robot/__init__.py",
+      "navgpt/robot/evaluation.py",
+      "navgpt/robot/monitor.py",
+      "navgpt/robot/policy.py",
+      "navgpt/settings.py",
+      "navgpt/timing.py",
+      "navgpt/vla/acceptance.py"
+    ],
+    "navgpt/planner/tools/go2_mcp.py": [
+      "navgpt/planner/tools/frame_store.py",
+      "navgpt/planner/tools/go2_tools.py",
+      "navgpt/robot/policy.py",
+      "navgpt/timing.py"
+    ],
+    "navgpt/planner/tools/go2_tools.py": [
+      "navgpt/planner/observation_payload.py",
+      "navgpt/planner/tools/frame_store.py",
+      "navgpt/robot/__init__.py",
+      "navgpt/robot/feedback.py",
+      "navgpt/robot/places.py"
+    ],
+    "navgpt/planner/motion_status.py": [
+      "navgpt/planner/observation_payload.py",
+      "navgpt/timing.py"
+    ],
+    "navgpt/planner/observation_payload.py": [],
+    "navgpt/planner/go2view.py": [
+      "navgpt/robot/evaluation.py"
+    ],
+    "navgpt/timing.py": [],
+    "navgpt/places.py": [],
+    "navgpt/planner/conversation.py": [
+      "navgpt/planner/go2view.py",
+      "navgpt/robot/monitor.py"
+    ],
+    "navgpt/planner/request_trace.py": [],
+    "navgpt/planner/turns.py": [],
+    "navgpt/planner/tools/frame_store.py": [],
+    "navgpt/planner/runtimes/codex.py": [
+      "navgpt/planner/config.py",
+      "navgpt/planner/conversation.py",
+      "navgpt/planner/motion_status.py",
+      "navgpt/planner/observation_payload.py",
+      "navgpt/planner/runner.py",
+      "navgpt/planner/runtimes/codex_pricing.py",
+      "navgpt/planner/runtimes/codex_watchdog.py",
+      "navgpt/planner/turns.py"
+    ],
+    "navgpt/planner/runtimes/codex_watchdog.py": [],
+    "navgpt/planner/runtimes/codex_pricing.py": [],
+    "navgpt/planner/runtimes/claude.py": [
+      "navgpt/planner/config.py",
+      "navgpt/planner/conversation.py",
+      "navgpt/planner/motion_status.py",
+      "navgpt/planner/runner.py"
+    ],
+    "navgpt/planner/runtimes/openai_compatible.py": [
+      "navgpt/planner/motion_status.py",
+      "navgpt/planner/runner.py",
+      "navgpt/planner/runtimes/context.py",
+      "navgpt/planner/turns.py",
+      "navgpt/timing.py"
+    ],
+    "navgpt/planner/runtimes/context.py": [],
+    "navgpt/cli.py": [
+      "navgpt/environment/datasets.py",
+      "navgpt/launch.py",
+      "navgpt/planner/merge.py",
+      "navgpt/planner/runner.py",
+      "navgpt/planner/runtimes/claude.py",
+      "navgpt/planner/runtimes/codex.py",
+      "navgpt/planner/runtimes/openai_compatible.py",
+      "navgpt/planner/viewer.py",
+      "navgpt/planner/vla_only.py",
+      "navgpt/robot/task.py",
+      "navgpt/settings.py",
+      "navgpt/vla/acceptance.py",
+      "navgpt/vla/checkpoint.py"
+    ],
+    "navgpt/launch.py": [
+      "navgpt/planner/config.py",
+      "navgpt/planner/merge.py",
+      "navgpt/robot/task.py",
+      "navgpt/settings.py"
+    ],
+    "navgpt/settings.py": [
+      "navgpt/environment/scenes.py",
+      "navgpt/planner/config.py",
+      "navgpt/planner/runner.py",
+      "navgpt/planner/tools/ablation.py",
+      "navgpt/robot/__init__.py",
+      "navgpt/robot/config.py",
+      "navgpt/robot/policy.py",
+      "navgpt/vla/views.py"
+    ],
+    "navgpt/planner/config.py": [],
+    "navgpt/planner/runner.py": [
+      "navgpt/planner/config.py",
+      "navgpt/planner/prompts.py",
+      "navgpt/planner/request_trace.py",
+      "navgpt/planner/runtimes/claude.py",
+      "navgpt/planner/runtimes/codex.py",
+      "navgpt/planner/runtimes/openai_compatible.py",
+      "navgpt/planner/tools/ablation.py",
+      "navgpt/planner/turns.py",
+      "navgpt/robot/__init__.py",
+      "navgpt/robot/task.py",
+      "navgpt/timing.py"
+    ],
+    "navgpt/planner/prompts.py": [],
+    "navgpt/planner/viewer.py": [
+      "navgpt/planner/__init__.py",
+      "navgpt/planner/conversation.py",
+      "navgpt/planner/flowview.py",
+      "navgpt/planner/go2view.py",
+      "navgpt/planner/runner.py",
+      "navgpt/planner/turns.py",
+      "navgpt/robot/evaluation.py"
+    ],
+    "navgpt/robot/vla.py": [
+      "navgpt/robot/go2.py",
+      "navgpt/vla/acceptance.py"
+    ],
+    "navgpt/vla/__main__.py": [
+      "navgpt/settings.py",
+      "navgpt/vla/api.py"
+    ],
+    "navgpt/vla/api.py": [
+      "navgpt/timing.py",
+      "navgpt/vla/acceptance.py",
+      "navgpt/vla/agent.py",
+      "navgpt/vla/checkpoint.py",
+      "navgpt/vla/images.py",
+      "navgpt/vla/navigation.py",
+      "navgpt/vla/prediction_queue.py",
+      "navgpt/vla/views.py"
+    ],
+    "navgpt/vla/agent.py": [
+      "navgpt/timing.py",
+      "navgpt/vla/runtime/embodiments.py",
+      "navgpt/vla/runtime/inference.py",
+      "navgpt/vla/runtime/models/image_processing_navgpt3.py"
+    ],
+    "navgpt/vla/images.py": [],
+    "navgpt/vla/views.py": [],
+    "navgpt/vla/checkpoint.py": [],
+    "navgpt/vla/acceptance.py": [],
+    "navgpt/vla/prediction_queue.py": [],
+    "navgpt/vla/runtime/__init__.py": [
+      "navgpt/vla/runtime/inference.py"
+    ],
+    "navgpt/vla/runtime/embodiments.py": [],
+    "navgpt/vla/runtime/inference.py": [
+      "navgpt/vla/checkpoint.py",
+      "navgpt/vla/runtime/models/modeling_navgpt3.py",
+      "navgpt/vla/runtime/models/processing_navgpt3.py"
+    ],
+    "navgpt/vla/runtime/models/__init__.py": [],
+    "navgpt/vla/runtime/models/configuration_navgpt3.py": [],
+    "navgpt/vla/runtime/models/image_processing_navgpt3.py": [],
+    "navgpt/vla/runtime/models/modeling_navgpt3.py": [
+      "navgpt/vla/runtime/models/configuration_navgpt3.py"
+    ],
+    "navgpt/vla/runtime/models/processing_navgpt3.py": [
+      "navgpt/vla/runtime/models/image_processing_navgpt3.py"
+    ],
+    "navgpt/robot/ssh_capture.py": []
+  }
+}

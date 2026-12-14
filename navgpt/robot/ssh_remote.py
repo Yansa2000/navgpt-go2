@@ -10,7 +10,7 @@ import threading
 import time
 
 if __package__:
-    from .avoidance import AvoidanceMotion, MAX_LATERAL_SPEED_MPS, MAX_REVERSE_SPEED_MPS, MoveError
+    from .avoidance import AvoidanceMotion, bounded_velocity, MoveError
 
 
 class Output:
@@ -48,86 +48,48 @@ class Output:
 
 class AvoidanceControl:
     def __init__(self, options, emit):
-        from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber
-        from unitree_sdk2py.idl.unitree_go.msg.dds_ import WirelessController_
+        from unitree_sdk2py.core.channel import ChannelFactoryInitialize
 
         self.options, self.emit = options, emit
         self.commands = threading.RLock()
-        self.wireless_lock = threading.Lock()
         self.takeover = threading.Event()
-        self.remote_active = False
         self.control_fault = False
         self.quit = threading.Event()
         self.last_move = 0.
-        self.remote_time = None
-        self.subscriber = None
         self.watchdog = None
         ChannelFactoryInitialize(0, options['network_interface'])
         self.motion = AvoidanceMotion(options['rpc_timeout_s'],
                                       enable_on_startup=not options.get('check_only', False))
-        try:
-            self.subscriber = ChannelSubscriber(options['remote_topic'], WirelessController_)
-            self.subscriber.Init(self.wireless, 1)
-        except Exception as error:
-            if self.subscriber is not None:
-                self.subscriber.Close()
-            self.subscriber = None
-            if options.get('require_remote_feedback', True):
-                raise
-            emit(dict(event='remote_error', reason=str(error)))
         self.watchdog = threading.Thread(target=self._watch, daemon=True)
         self.watchdog.start()
 
-    def remote_stale(self):
-        return (self.options.get('require_remote_feedback', True) and
-                (self.remote_time is None or
-                 time.monotonic()-self.remote_time > self.options['remote_max_age_s']))
-
-    def wireless(self, message):
-        axes = [float(getattr(message, name)) for name in ('lx', 'ly', 'rx', 'ry')]
-        valid = all(math.isfinite(value) and abs(value) <= 1.01 for value in axes)
-        with self.wireless_lock:
-            self.remote_time = time.monotonic()
-            self.remote_active = (not valid or bool(message.keys & self.options['key_mask']) or
-                                  any(abs(value) > self.options['deadzone'] for value in axes))
-            if self.remote_active:
-                self.takeover.set()
-            self.emit(dict(event='wireless', axes=axes if valid else None, keys=int(message.keys),
-                           takeover=self.remote_active))
-
     def rearm(self):
-        with self.commands, self.wireless_lock:
+        with self.commands:
             if self.control_fault:
                 raise ValueError('onboard control fault prevents handback')
             if self.motion.active:
                 raise ValueError('onboard API still owns motion control')
-            if self.remote_active:
-                raise ValueError('last wireless input was active; release the controls until neutral feedback arrives')
-            if self.remote_stale():
-                raise ValueError('required wireless feedback is stale or unavailable')
             self.takeover.clear()
-            # Order the handback event before any later wireless input.
+            # Acknowledge restored control before accepting another command.
             self.emit(dict(event='rearmed'))
 
     def move(self, vx, yaw, *, vy=0., expires_remote=None):
         with self.commands:
             if expires_remote is not None and time.monotonic() >= expires_remote:
                 raise TimeoutError('expired move command')
-            if (self.takeover.is_set() or self.remote_stale()
+            if (self.takeover.is_set()
                     or not all(isinstance(value, (int, float)) and not isinstance(value, bool)
-                               and math.isfinite(value) for value in (vx, vy, yaw))
-                    or not -min(MAX_REVERSE_SPEED_MPS, self.options['max_velocity_mps']) <= vx <= self.options['max_velocity_mps']
-                    or (vx < 0 and (vy or yaw))
-                    or abs(vy) > min(self.options.get('max_lateral_velocity_mps', MAX_LATERAL_SPEED_MPS),
-                                     self.options['max_velocity_mps'])
-                    or (vy and (vx or yaw))
-                    or abs(yaw) > self.options['max_yaw_rps']):
+                               and math.isfinite(value) for value in (vx, vy, yaw))):
                 raise ValueError('move rejected by remote limits or manual takeover')
+            limits = self.options['velocity_limits']
+            vx = bounded_velocity(vx, limits['forward_mps'])
+            vy = bounded_velocity(vy, limits['lateral_mps'])
+            yaw = bounded_velocity(yaw, limits['yaw_rps'])
             self.motion.start()
             if expires_remote is not None and time.monotonic() >= expires_remote:
                 self.stop()
                 raise TimeoutError('move expired while acquiring avoidance control')
-            if self.takeover.is_set() or self.remote_stale():
+            if self.takeover.is_set():
                 raise RuntimeError('move cancelled while acquiring avoidance control')
             self.last_move = time.monotonic()
             return self.motion.move(vx, yaw, vy=vy)
@@ -146,19 +108,17 @@ class AvoidanceControl:
             with self.commands:
                 command_age = time.monotonic()-self.last_move
                 expired = command_age > self.options['deadman_s']
-                remote_stale = self.remote_stale()
                 takeover = self.takeover.is_set()
-                if not self.motion.active or not (expired or remote_stale or takeover):
+                if not self.motion.active or not (expired or takeover):
                     continue
                 self.takeover.set()
-                self.control_fault |= expired or remote_stale
+                self.control_fault |= expired
                 try:
                     code = self.stop()
                     if self.control_fault and not fault_reported:
                         self.emit(dict(
                             event='fault',
                             reason=(f'command timeout={expired}, '
-                                    f'remote feedback stale={remote_stale}, '
                                     f'takeover={takeover}; avoidance stop code={code}'),
                             command_age_s=command_age,
                             deadman_s=self.options['deadman_s']))
@@ -172,11 +132,7 @@ class AvoidanceControl:
         self.quit.set()
         if self.watchdog:
             self.watchdog.join(timeout=3 * self.options['rpc_timeout_s'] + .3)
-        try:
-            self.stop()
-        finally:
-            if self.subscriber:
-                self.subscriber.Close()
+        self.stop()
 
 
 def main():

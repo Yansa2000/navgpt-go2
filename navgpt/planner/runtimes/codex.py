@@ -124,8 +124,8 @@ class CodexPlannerRuntime:
             "usd_per_million_tokens": dict(CODEX_USD_PER_MILLION), "turn_unit": TURN_UNIT}}
 
     async def run(self, ctx: EpisodeContext, sink: EventSink) -> SessionOutcome:
-        from ..observations import MotionObservationStream
-        async with MotionObservationStream(ctx, sink):
+        from ..motion_status import MotionStatusStream
+        async with MotionStatusStream(ctx, sink):
             return await self._run(ctx, sink)
 
     async def _run(self, ctx: EpisodeContext, sink: EventSink) -> SessionOutcome:
@@ -176,14 +176,12 @@ class CodexPlannerRuntime:
             sink.emit("mcp_status", {"status": "connected", "tools": sorted(actual)})
             sink.emit("system_init", {"model": ctx.model, "tools": sorted(actual), "thread_id": thread.id})
             from ..conversation import steer_messages
-            from ..observations import codex_prompt
+            from ..motion_status import codex_prompt
             async def prepare_input(text):
                 return await codex_prompt(ctx, text, sink)
             prompt = ctx.first_prompt
             while True:
-                stream = getattr(ctx, "observation_stream", None)
-                if stream and stream.task:
-                    stream.response_finished()
+                stream = getattr(ctx, "motion_status_stream", None)
                 # Bound the start RPC as well; a failed start has unknown outcome
                 # and therefore must not be blindly resubmitted.
                 turn = await asyncio.wait_for(
@@ -194,7 +192,7 @@ class CodexPlannerRuntime:
                 events = watchdog.events(turn, sink)
                 input_lock = asyncio.Lock()
                 delivery = asyncio.create_task(steer_messages(turn, ctx.user_messages, prepare_input, input_lock=input_lock)) if ctx.user_messages else None
-                stream = getattr(ctx, "observation_stream", None)
+                stream = getattr(ctx, "motion_status_stream", None)
                 live_delivery = asyncio.create_task(stream.steer(turn, input_lock=input_lock)) if stream and stream.task else None
                 try:
                     with (ctx.workdir / "raw.jsonl").open("a") as raw:
@@ -207,9 +205,6 @@ class CodexPlannerRuntime:
                             if event.method in ("item/started", "item/completed"):
                                 item = payload.get("item", {})
                                 kind = item.get("type")
-                                if (stream and stream.task and event.method == 'item/completed'
-                                        and kind in ('mcpToolCall', 'agentMessage')):
-                                    stream.response_finished(reason=kind, item_id=item.get("id"))
                                 if kind == "mcpToolCall":
                                     if event.method == "item/started":
                                         sink.emit("tool_use", {"id": item["id"], "name": "mcp__env__" + item["tool"], "input": item["arguments"]})
@@ -294,7 +289,7 @@ class CodexPlannerRuntime:
                     if stream and stream.task:
                         # A new inference must not overlap an outstanding robot
                         # action, or override cancellation/manual takeover.
-                        from ..observations import _capture, confirm_wait_stop
+                        from ..motion_status import _capture, confirm_wait_stop
                         observation = await asyncio.to_thread(_capture, ctx)
                         stream.accept(observation)
                         if (observation.get('motion_active') or observation.get('cancelled')
@@ -309,7 +304,7 @@ class CodexPlannerRuntime:
                                                'delay_s': delay})
                     await asyncio.sleep(delay)
                     prompt = ('上一次规划响应因长时间无有效输出已中断。继续原任务，保留用户的最新要求。'
-                              '下面是最近已调用工具及返回结果；不得重放这些调用。根据最新图像、位姿和实际动作结果重新规划。\n'
+                              '下面是最近已调用工具及返回结果；不得重放这些调用。先调用 observe_forward 获取最新图像，再结合位姿和实际动作结果重新规划。\n'
                               + json.dumps(recent_tools, ensure_ascii=False))
                     if stream and stream.task:
                         from ..observation_payload import observation_summary
@@ -321,15 +316,12 @@ class CodexPlannerRuntime:
                     continue
                 if watchdog.completed_response:
                     retries = 0
-                if (stream and stream.task and (stream.active or stream.pending_results or stream.waiting_for_frame) and not limited and not error
+                if (stream and stream.task and (stream.active or stream.pending_results) and not limited and not error
                         and terminal and terminal.get('status') == 'completed'
                         and not (sink.last_step_result or {}).get('ended')):
                     message = None
-                    if stream.waiting_for_frame:
-                        message = await stream.wait_for_recovery_or_message()
-                    else:
-                        await stream.next_frame()
-                    prompt = message['text'] if message else '依据最新图像和 action_id 的实际反馈继续任务；动作未结束时可以监测或抢占。'
+                    await stream.next_delivery()
+                    prompt = message['text'] if message else '依据 action_id 完成反馈继续任务；需要当前画面时调用 observe_forward。'
                     if message:
                         ctx.user_messages.acknowledge(message)
                     terminal = None
@@ -341,7 +333,7 @@ class CodexPlannerRuntime:
                         or terminal.get('status') != 'completed'
                         or (sink.last_step_result or {}).get('ended')):
                     break
-                from ..observations import confirm_wait_stop
+                from ..motion_status import confirm_wait_stop
                 await confirm_wait_stop(ctx, sink)
                 message = await ctx.user_messages.receive(waiting=True)
                 prompt = message['text']

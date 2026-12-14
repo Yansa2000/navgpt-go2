@@ -8,7 +8,7 @@
 
 ```text
 Planner 环境 ── MCP / HTTP ── Go2 环境 ── Unitree SDK ── Go2
-                                  ├── D455 RGB-D
+                                  ├── D455 RGB
                                   └── SDK 启动局部里程计 / 可选外部位姿
 
 VLA 环境 ── 单前向 /predict ── Go2 服务内桥接 ── 同一闭环控制器
@@ -17,7 +17,7 @@ VLA 环境 ── 单前向 /predict ── Go2 服务内桥接 ── 同一闭
 | 环境 | 建议目录 | 职责 | 当前 Go2 任务是否启动 |
 | --- | --- | --- | --- |
 | Planner | `.envs/planner` | 大模型运行时、MCP、任务心跳与日志 | 是 |
-| Go2 | `.envs/go2` | SDK、DDS 状态订阅、D455 RGB-D、统一控制器 | 是 |
+| Go2 | `.envs/go2` | SDK、DDS 状态订阅、D455 RGB、统一控制器 | 是 |
 | VLA | `.envs/vla` | NavGPT3 权重加载和单前向航点预测，需要兼容的 NVIDIA GPU | `vla_enabled: true` 时需要 |
 
 当前 `go2.yaml` 使用第 3.6 节的 SSH 模式，三个 Python 环境在笔记本，机载端复用
@@ -80,7 +80,7 @@ python3.11 -m venv .envs/go2
 `--no-deps` 用于安装本仓库的服务代码，避免把 Planner 的运行时依赖装进 Go2
 环境。`requirements-go2.txt` 提供 NumPy、Pillow、PyYAML 和 RealSense Python
 绑定；本地 SDK 的 `setup.py` 额外声明 `cyclonedds==0.10.2`、NumPy 和 OpenCV。
-SDK 不提供本方案所需的完整 SLAM，也不负责 D455 RGB-D 采集。
+SDK 不提供本方案所需的完整 SLAM，也不负责 D455 RGB 采集。
 
 ### 3.2 CycloneDDS 构建失败时
 
@@ -130,7 +130,7 @@ ip -brief address
 | Go2 `wlan0` | `192.168.100.100/24` | 接收笔记本的 SSH 连接 |
 | Go2 `br0` | `192.168.123.18/24` | 机载进程接入内部 DDS 网络 |
 | 内部邻居 | `192.168.123.161` | 邻居表确认可达，具体发布进程归属待确认 |
-| D455F | 序列号 `343622300591` | USB 数据线连接 Go2 机载电脑，机载采集程序读取 RGB-D |
+| D455F | 序列号 `343622300591` | USB 数据线连接 Go2 机载电脑，机载采集程序读取 RGB |
 
 ```text
 ROG 笔记本                         Go2 机载电脑 aarch64
@@ -146,8 +146,8 @@ SSH 客户端             TCP 22       SSH 服务
 `lsusb -t` 显示 480M，原生 `rs-save-to-disk` 已成功取图。
 现场保留的 `rs-save-to-disk-output-Color.png` 是此前采集的 640×480 彩色帧。
 同目录的 `rs-save-to-disk-output-Depth.png` 保存为 8 位 RGB 图像，供查看深度可视化，
-原始 Z16 深度帧通过实时相机链路采集。
-配置中的彩色 RGB8 和深度 Z16 同时 `640×480 @ 30 FPS` 仍需实际验证。
+该深度图为早期诊断产物，当前实时链路不再采集深度。
+当前仅启用彩色 RGB8 `640×480 @ 30 FPS`。
 更换支持 SuperSpeed 的线或接口后，用 `lsusb -t` 和双流采集结果确认链路。
 
 笔记本经 Wi-Fi 直订阅 `rt/sportmodestate` 的现场结果为零匹配。
@@ -204,7 +204,7 @@ Ctrl+C 结束接收，机载订阅器随 SSH 输入关闭而退出。
 当前 `configs/experiments/go2.yaml` 使用 `robot.transport: ssh`。
 机器人 HTTP 服务、Planner 和 VLA 均在笔记本运行，机载复用现有 C++ 位姿订阅器。
 用户已验证 `go2_pose_ssh.py run` 能返回官方位姿。NavGPT 的 SSH 适配器直接读取
-相同程序的 JSON 流，复用已有的 SDK 局部里程计、连续性检查和闭环控制器。
+相同程序的 JSON 流，复用已有的 SDK 局部里程计和闭环控制器。
 
 ```text
 笔记本 Planner → 本机 HTTP :9300 → Controller → SSH → 机载 ObstaclesAvoidClient
@@ -219,7 +219,7 @@ Ctrl+C 结束接收，机载订阅器随 SSH 输入关闭而退出。
 实测可直接访问机载 `192.168.100.100`，`robot.ssh.host` 使用
 `unitree@192.168.100.100`。接线方式与实际地址、路由需一起核对。`pose_command` 默认
 `~/.cache/navgpt-go2-pose/build/go2_pose`。后台状态流、控制流和校时流复用同一条 SSH 连接。
-启动 SSH 相机时会为 RGB-D 传输单独建立连接并认证。终端启动可输入密码，使用密钥的无交互服务可设置
+启动 SSH 相机时会为 RGB 传输单独建立连接并认证。终端启动可输入密码，使用密钥的无交互服务可设置
 `robot.ssh.batch_mode: true`。认证凭据由 SSH 管理。
 
 本体网线接入后，在笔记本检查有线网卡及到机载主机的路由。
@@ -252,7 +252,7 @@ SSH 服务、账户和程序路径需分别核实。位姿程序实际运行在�
 时钟采样往返时延。映射每秒更新，`robot.ssh.clock_drift_ppm` 为两端相对时钟速率差的假设上界，
 默认 1000 ppm，当前现场配置为 50000 ppm，校准间隙的漂移也计入误差。校准下界调整后与已交付时间重叠的
 样本会跳过，保持里程计时间递增。旧样本、乱序、非有限值和断流会使数据失效。
-`--feedback-only` 模式的 `remote_ready` 为 false，表示该会话只提供状态。
+`--feedback-only` 会话只提供状态，不能发起运动。
 
 本次有线现场检查已通过 `192.168.100.100` 完成 SSH 登录，机载 C++ 位姿程序
 可执行。本机只读适配器连续记录 41.5 秒、828 行有效原始状态，跨越多次校准，
@@ -292,37 +292,41 @@ SSH 启动和运动请求的外层等待预算包含这些查询重试。
 当前配置把速度反馈停稳确认延后至任务结束。任务中 `stop_command_sent=true` 且
 `stop_confirmed=null` 表示停车命令已发送，尚未确认停稳。
 
-机器人执行层控制器为 `navgpt/robot/go2.py` 中的 `Controller`：上接 Robot HTTP/MCP
-运动工具，下接本机或 SSH 的 Unitree 避障 SDK。前进、后退和横移使用
-`no_progress_command_count: 10` 替代原来的 8 秒平移无进展计时。
-检测器位于 `navgpt/robot/progress.py`，将新鲜 SDK 样本与采集前已发送的相似指令配对，
-同一样本不重复计数。指令各分量允许 `no_progress_command_tolerance: 0.05` 的绝对变化
-或 15% 的相对变化，明显改变指令、恢复实际位移或反馈暂停后重新计数。
-连续 10 个配对样本的 SDK 平面速度不超过 `no_progress_speed_epsilon_mps: 0.02` 时
-触发无进展；若瞬时速度有抖动，同一个 10 样本窗口的净里程计速度也接近零、且位移范围
-不超过 `progress_epsilon: 0.03` 米，同样触发。触发后停车确认、返回 `stalled=true`，任务保留。
-仅发送了 10 次但没有对应的新鲜反馈不会触发此判定；过期反馈仍走原有停车等待逻辑。
-旧参数 `no_progress_timeout_s` 已移除，配置校验会提示迁移。
-原地转向仍使用 `turn_no_progress_timeout_s` 和角度进展判断，整个动作仍受 `action_timeout_s` 限制。
-机载断流、命令超时和人工接管时由会话请求停车，SDK 调用本身受 RPC 超时约束。
+机器人执行层控制器为 `navgpt/robot/go2.py` 中的 `Controller`。
+三轴速度只使用 `velocity_limits.forward_mps/lateral_mps/yaw_rps` 的有符号上下限，
+统一在指令出口和机载 SSH 端限幅。零速度始终允许。已删除最低非零速度、最小转角、
+横移距离上限、轨迹偏差门槛及平移/转向无进展检测；未收敛动作由 `action_timeout_s` 结束。
+控制增益、到达容差、控制周期和停稳阈值继续在配置中显式保留。
+
+`min_turn_deg: 15.0`、`min_forward_m: 1.0`、`min_lateral_m: 0.3` 是显式运动请求的最小目标量：
+`navigate_relative` 的非零转角、正向前进和非零侧移不足对应下限时，按原方向提升；
+`scan_surroundings` 的非零转角也按最小转角提升。零值保持零，`navigate_relative(0, 0)` 仍可停车。
+倒退距离保持原请求，并继续检查历史路径覆盖。
+这些参数在控制入口归一化一次，不会把 `navigate_to_node` 和 VLA 的内部航点残差扩大。
+结果中的 `requested_motion` 是原始请求，`target_motion` 是提升后的控制目标；实测运动量仍看
+`actual_turn_deg`、`actual_distance_m`、`actual_lateral_m`。目标按现有到达容差停车，最小目标量不保证
+实测运动量恰好等于该值，取消、阻塞或反馈失效也可提前结束运动。
+
+
+`max_age_s` 统一限制图像、位姿、SDK 和机载控制状态的年龄；
+`frame_timeout_s` 统一用于等待新帧或反馈恢复。VLA 与普通动作共用 `action_timeout_s`，
+单次推理受 `vla_request_timeout_s` 限制，不再额外检查预测图像年龄或位姿漂移。
+时钟映射和图像/位姿配对误差参数仍保留，避免把不同采样时刻混为一谈。
+
+节点仅配置 `place_snap_radius_m`，统一用于转弯建点去重、标注复用、图像关联及坐标选点。
+SDK 位姿不再按速度或位移跳变阈值拒绝；仍保留有效数值、时间顺序和坐标参考检查。
+轨迹反馈中断会标记断点，返程不能跨越未记录路径。
 
 `robot.ssh.python` 指向机载 SDK 解释器。需要额外 SDK 环境变量时，
 通过 `robot.ssh.sdk_setup` 列出加载脚本，默认空列表。
 
-`robot.require_remote_feedback` 配置遥控反馈是否为运动前置条件。
-当前真机配置和示例配置均为 `false`，SDK 初始化、状态与图像就绪后，
-缺少遥控样本也可以进入控制流程。设为 `true` 时，
-新鲜遥控反馈为必需条件，超龄会拒绝或停止运动。
-收到遥控摇杆或按键接管输入后仍暂停自主导航并请求停车。
-旧配置省略此项时沿用要求遥控反馈的行为。
+人工接管只通过显式 `go2__manual_takeover` 开始/结束事件通知，不订阅无线遥控器，
+不判断摇杆死区或按键掩码。`control_ready` 只报告 SDK 和机载控制会话是否可用。
+事件入口的调用格式见第 6 节。操作者或外部控制程序必须发送开始和结束通知。
 
-`/health` 的 `remote_ready` 报告实际遥控反馈，
-`control_ready` 报告 SDK 控制会话与配置策略是否就绪，
-Planner 预检和运动控制使用 `control_ready`。
-全局深度有效比例门槛及其 `min_depth_coverage` 配置键已删除。
-平地前向几何净空可通过 `robot.forward_clearance` 启用，标定和覆盖范围见
-[Go2 净空与停止](GO2.md#停止输出与验证)。`retrace_segment_max_m` 限制返程每个短直段选点覆盖的记录路径长度。
-选点保留明显拐弯，运动期间检查实际位置是否偏离记录路线。
+相机不采集深度，已删除 RGB/深度配对阈值、深度新鲜度门禁和深度净空模块。
+`retrace_segment_max_m` 限制返程每段选点覆盖的记录路径长度，选点保留明显拐弯。
+转向诊断开关、自动机载遥测采集连接和专用诊断日志均已移除；普通动作记录仍保留。
 
 在笔记本检查机载 SDK 环境、状态与控制服务：
 
@@ -336,21 +340,21 @@ Planner 预检和运动控制使用 `control_ready`。
 
 早期机载 SportClient 版本查询通过，当时联合检查中 `remote_ready=false`、
 `control_ready=true`，相机/位姿配对误差约 41–49 毫秒。
-未配置 `robot.forward_clearance` 时，前向运动使用 RGB-D 的采样时间、连续位姿和 SDK 状态检查数据时效和控制反馈。
+前向运动使用 RGB 采样时间、连续位姿和 SDK 状态检查数据时效和控制反馈。
 末次无运动重连被机载 SSH 关闭，尚未重新完成整套实机检查，前进指令仍等待用户同意。
 
 #### 完整机器人服务
 
 机器人服务支持 `robot.camera.transport: local` 和 `ssh`，省略时使用本机 USB。
-当前 Go2 配置使用 `ssh`，机载 C++ 程序采集对齐的 RGB8 和原始 Z16，
-通过独立 SSH 连接上的无损 zlib 二进制流回传笔记本，减少大帧对校时和控制反馈的排队影响。接收端按深度比例换算为米，
-复用 SSH 时钟校准，并检查源采样年龄、双流时间差、序号和流完整性。
-`robot.camera.stream_fps` 设置 SSH 回传上限，`robot.camera.fps` 设置 D455 采集帧率。
-启用回传限速后，笔记本收完一帧才请求下一帧。机载程序等到发送时隙，
-丢弃相机缓冲中的旧帧，再取新帧做对齐和压缩。实际回传帧率由链路和限速共同决定。
-启用该项前需部署下方的新版机载程序，再用同一份配置重启机器人服务。
-短暂缺帧或数据超龄时，运动会先停车，再等待停稳后采集的合格深度帧。
-运动中的等待计入当前动作时限，观察和启动检查使用 `robot.frame_timeout_s`。
+当前 Go2 配置使用 `ssh`，机载 C++ 程序只采集 RGB8 彩色流，以无损 zlib 包回传。
+协议 2 的像素载荷为 `width * height * 3` 字节，不包含深度、深度比例和深度时间戳。
+相机内参来自彩色流。接收端复用 SSH 时钟校准并检查 RGB 的源采样年龄。
+`robot.camera.stream_fps: 5` 限制回传上限；接收端消费上一包后才请求下一帧，
+发送端丢弃缓冲旧帧再采集新帧。设备 `fps: 30` 与回传帧率独立。
+升级必须按下方命令重新编译并部署机载 `go2_camera`，随后重启机器人服务；
+旧协议 1 会被明确拒绝，不能只更新笔记本 Python 代码。
+缺帧或数据过期时先停车，等待停稳后采集的新 RGB；超时保持停止并返回等待/失败反馈。
+
 相机进程退出或流完整性错误仍会报告采集故障。
 `robot.camera` 下的外参和流规格需按实际安装标定。
 
@@ -370,10 +374,10 @@ ssh unitree@192.168.100.100 \
 该入口复用反馈会话，支持终端密码认证：
 
 ```bash
-.envs/go2/bin/python -m navgpt.robot --config configs/experiments/go2.yaml --check-rgbd
+.envs/go2/bin/python -m navgpt.robot --config configs/experiments/go2.yaml --check-rgb
 ```
 
-检查输出包含 `rgbd_age_s`、`camera_error`、原始 `state.error_code`、
+检查输出包含 `rgb_age_s`、`camera_error`、原始 `state.error_code`、
 `sdk_status_ready`、`pose_pair_ready` 和配对误差上界 `pose_pair_max_error_s`。
 相机启动时允许最多 5 秒双流时间同步预热。检查结束用 Ctrl+C 关闭相机与位姿订阅器。
 
@@ -389,7 +393,7 @@ ssh unitree@192.168.100.100 \
 随后输出数值的检查中，配对误差上界为 41–53 毫秒，`sdk_status_ready` 为 true，
 相机与 SDK 没有报告错误。真实运动和遥控接管仍需独立验收。
 
-本机 RGB-D 和机载 SDK 控制环境就绪后，在笔记本启动服务。
+本机 RGB 和机载 SDK 控制环境就绪后，在笔记本启动服务。
 
 ```bash
 .envs/go2/bin/python -m navgpt.robot --config configs/experiments/go2.yaml
@@ -399,7 +403,7 @@ Planner 使用本机 `http://127.0.0.1:9300`，VLA 使用本机
 `http://127.0.0.1:28473`。`configs/paths.yaml` 填写笔记本的 Python 和模型路径。
 状态可通过 `curl --noproxy '*' http://127.0.0.1:9300/health` 查看，
 其中 `transport` 为 `ssh`，`sdk_error` 提供 SSH 适配器的失效原因。
-完成 RGB-D、控制就绪、时间配对及第 4.5 节 VLA 验收后，再进行 Planner 预检。
+完成 RGB、控制就绪、时间配对及第 4.5 节 VLA 验收后，再进行 Planner 预检。
 机器人服务的退出清理会请求停车，纯状态检查使用前述检查模式。
 
 ## 4. VLA 环境
@@ -607,8 +611,8 @@ cp configs/experiments/go2.example.yaml configs/experiments/go2.yaml
 ```
 
 示例不是现场标定。填写网卡、真实状态话题、相机序列号、光学到机体外参、
-速度/角速度和停止容差。仅在受控区域确认机体旋转净空后，设置
-`rotation_clearance_confirmed: true`。运动尺寸由每次 `navigate_relative` 请求指定。
+三轴速度上下限和停止容差。运动尺寸由每次 `navigate_relative` 请求指定；
+执行层不再要求旋转净空确认开关。
 
 工具清单由平台及 `robot.vla_enabled` 自动生成，无需在样例中配置 `planner.tools`。
 以下为启用 VLA 时的清单，关闭 VLA 时不包含 `navigate_by_instruction`：
@@ -628,7 +632,7 @@ planner:
 
 | 工具 | 语义 |
 | --- | --- |
-| `observe_node()` | 列出会话内 odom 地点，不附图、不补拍 |
+| `observe_node()` | 列出会话内 odom 地点，Planner 工具层附当前缓存图，不等待补拍 |
 | `observe_node(place=0)` | 回看地点 0 的已有原图和采集信息，不移动 |
 | `annotate_node(name, caption, place=None, clause=None)` | 为地点命名，内部保存返程锚点；只返回地点 ID、名称和标注状态 |
 | `navigate_to_node(target)` | 按地点 ID、名称、坐标选点或已执行 VLA 关键帧沿历史路径导航，返回实际行走的坐标轨迹 |
@@ -649,8 +653,8 @@ planner:
 返回，不引用尚未执行的预测航点。
 
 路径来自所有运动的真实 odom 采样；节点连接重放保留拐角，最后到标注锚点也
-经过 SDK 位姿闭环和 RGB-D 时效检查。超时或取消时报告实际进度。
-无 SLAM 时可标注和返回，但没有地图校正漂移；frame/轨迹连续性失效或接管后
+经过 SDK 位姿闭环和 RGB 时效检查。超时或取消时报告实际进度。
+无 SLAM 时可标注和返回，但没有地图校正漂移；坐标参考失效或轨迹反馈中断后
 旧路径不可再导航。地点仅用于当前任务，重启清空。回看始终保留原采样信息，
 不要求实时传感器有效；没有合适原图明确报告，不补拍。完整调用示例见
 [GO2.md 的地点工具说明](GO2.md#地点标注与历史路径导航)。
@@ -667,7 +671,7 @@ planner:
 
 2026-11-29 软件联调已通过真实 Codex Planner、MCP 子进程、Robot HTTP 和闭环控制器。
 硬件层使用 FeedbackSDK 模拟，测试配置为七工具基础模式。Planner 实际调用
-`自动首图 → navigate_relative(0, 0.10) → terminate_episode`，
+`observe_forward → navigate_relative(0, 0.10) → terminate_episode`，
 任务正常结束并返回 `stop_confirmed=true`。
 结果保存在 `outputs/go2_software_check/3ed5501b39434087b78ac822261ee2b5/`，
 前端任务页、数据和相机接口均返回 200。
@@ -739,7 +743,7 @@ VLA 的十工具模式；所有进程使用同一份实验配置。当前 `go2.y
 真实图像模型验收后，保持此进程运行；重启 VLA 必须重新验收。
 
 
-终端 A：SSH 模式在笔记本启动机器人服务，按第 3.6 节先确认实时 RGB-D 和远端
+终端 A：SSH 模式在笔记本启动机器人服务，按第 3.6 节先确认实时 RGB 和远端
 控制消息类型。DDS 模式在 Go2/D455 所在主机启动机器人服务。
 
 ```bash
@@ -753,7 +757,7 @@ curl --noproxy '*' http://127.0.0.1:9300/health
 .envs/planner/bin/navgpt preflight --config configs/experiments/go2.yaml
 ```
 
-SDK、RGB-D 和控制会话 `control_ready` 应就绪。`odometry_ready` 为 false 时可以观察和回看，运动会
+SDK、RGB 和控制会话 `control_ready` 应就绪。`odometry_ready` 为 false 时可以观察和回看，运动会
 明确拒绝；需按 [GO2.md 的连续里程计输入约定](GO2.md#连续里程计输入不含-slam)
 在 SDK 模式核对源时间戳及状态；外部模式接入真实位姿，不能循环重发静态
 假位姿。生产者必须报告无效、真实采样时刻及
@@ -773,19 +777,12 @@ SDK、RGB-D 和控制会话 `control_ready` 应就绪。`odometry_ready` 为 fal
 用 `--web-instruction` 启动时，同一任务窗口可逐条提交指令。每条指令结束并确认
 停稳后，页面会继续接收指令，直到用户选择「结束会话」。取消或控制故障锁定后，
 开始新任务前需检查现场并重启服务。
-人工接管期间保留当前任务窗口和服务。停稳、松开遥控器后，在原页面提交新指令，
-Planner 会从当前位置重新规划。
-启动时已触发遥控接管也使用这一流程：首次提交指令后检查停稳和遥控器归零，
-通过才启动 Planner；若尚未归零或停稳确认失败，页面显示恢复失败原因，保留指令
-供重新提交，也可选择「结束会话」。其他启动故障（如校时、相机或 SDK 错误）仍会阻止启动。
+人工接管开始事件撤销自主运动并交还控制权，结束事件记录接管结束并结束任务。
+不再在原任务内等待新指令或调用 `resume_task` 恢复。启动时已接管也会等待接管结束，
+保存取消结果，不启动 Planner。
 
-遥控检测订阅 `robot.remote_topic`（默认 `rt/wirelesscontroller`）。任意摇杆超过
-`remote_axis_deadzone`，或按键命中 `remote_takeover_key_mask`，立即停止自主导航、
-请求发送零速度并交还遥控权。再次提交指令和确认停稳后才可恢复自主导航。
-`require_remote_feedback: true` 时，`remote_max_age_s` 超龄或没有消息会拒绝运动。DDS 回调不等待运动租约或 VLA 推理。
-需现场核对实际固件是否提供该话题、摇杆归一化范围、按键位和消息频率。
-其他人工控制入口（例如上位机应用）应在接管前发送以下事件；本项目不能仅凭
-没有遥控消息判定这些入口已经接管：
+人工接管开始前，由操作页面或外部程序通知下列接口；结束时向同一接口通知
+`active:false`。移动摇杆或按键本身不会被本服务识别为接管事件。
 
 ```bash
 curl --noproxy '*' -X POST http://127.0.0.1:9300/call/go2__manual_takeover \
@@ -793,6 +790,8 @@ curl --noproxy '*' -X POST http://127.0.0.1:9300/call/go2__manual_takeover \
   -d '{"inputs":{"source":"operator application"}}'
 ```
 
+外部入口在接管结束时向同一接口发送 `{"source":"应用名称","active":false}`；
+开始事件可省略 `active`，默认 `true`。
 这是控制网络内的接管通知接口，不属于 Planner 工具，不要求任务租约。`/health`
 和任务日志保留接管原因。Planner 在下一次心跳收到接管状态后结束本轮推理，
 任务窗口继续更新观测。
@@ -801,49 +800,27 @@ curl --noproxy '*' -X POST http://127.0.0.1:9300/call/go2__manual_takeover \
 和可选图像证据。检查实际执行量、失败原因和 `stop_confirmed`，不使用仿真
 SR/SPL。服务崩溃或控制链路丢失不能保证 Python 成功停车，现场保留人工急停。
 
-前向图由运行器自动送入 Planner：启动、新用户消息、工具反馈及运动中持续采样均有当前图像。
-运动工具复用动作后的前图；地点查询附带的历史图与当前图明确区分。图像带采样时间、
-位姿配对信息和起点距离，正常自动送图不发停车命令，不等待下一帧。`observe_forward` 不再是 Go2 工具。
-相机缺帧、源帧过期或观察请求暂时超时时，运行器确认原地停车并保持任务、心跳和观察重试。
-观察接口在没有新鲜图像时仍返回动作完成及停车反馈，不附旧图；异步动作完成也不等待补拍图像。
-缺图期间不接受排队等待执行的新运动。恢复后，由同一 Planner 会话根据新图和实测停点重新规划；
-被中断动作不会自行续跑。单纯相机超时不调用 `terminate_episode`，不消耗连续导航失败次数；
-用户取消、人工接管及无法确认停车仍按原规则处理。等待期间仍接受用户消息。
-`observation_wait` 记录源帧年龄、接收年龄及丢帧原因，`observation_recovered` 记录恢复。
-相机采集仍在独立线程运行，`robot.observation_hz: 1.0` 控制观察采样频率。
-`robot.observation_min_interval_s: 3.0` 单独限制周期送图间隔；新完成或失败的动作反馈
-绕过此间隔。Codex 每个模型响应间最多追加一条周期观察，等待模型完成文字或工具响应
-再开放下一次周期投递，避免连续新帧反复打断同一次推理。停车且无新结果时不追加观察。
-运动工具立即返回 `status=running` 和 `action_id`；实际位移、转角、停车及失败反馈随后
-放在自动观测的 `actions` 中，按 ID 对应。已完成结果成功投递后不再重复发送；未投递结果
-由运行器保留，即使已退出服务端最近动作列表也不会丢失。观察 JSON 仅保留精简的位姿、
-图像配对、起点距离、停车及动作进展/失败信息；相机内外参、重复位姿和逐帧轨迹不送入模型，
-完整采样及动作结果仍保留在原有日志中。Planner 可在动作执行时继续推理，并用新的
-`navigate_relative` 抢占旧动作。其他运动工具不允许并发，不能把接收确认当成完成。
-`navigate_to_node` 的完成结果额外保留压缩路线：`planned_trajectory` 是选定的计划路线，
-`trajectory` 是本次实际走过的轨迹，`target_xy` 是目标，`next_waypoint` 是最后尝试的路点。
-这两种轨迹分别表示计划和实测，不能用计划轨迹证明已经走过；它们随新增完成结果送达一次，
-不在后续每帧重复携带。服务端动作日志仍保存未压缩的实测采样轨迹。
-Codex 使用活动 turn 的 steer，Claude 使用多模态消息；兼容 API 在下一次 HTTP 推理时
-取最新图，推理请求与异步运动重叠。采样频率不是推理完成频率，慢模型不积压图像队列。
-Codex 的 `planner.codex_idle_timeout_s` 默认是 20 秒：无有效模型输出时中断旧 turn，
-确认收到结束事件并确认机器人停稳后，在原 thread 中携带最新画面、位姿和最近实际动作结果
-继续原任务，不重放已发出的工具调用。用量、审核元数据和持续送图不会重置静默计时。
-运动和 MCP 调用使用工具时限；显式 sleep 按指定时长加静默窗口等待，上下文压缩单独等待
-至少 180 秒。`planner.codex_recovery_max_retries: 5` 允许连续恢复五次，
-`planner.codex_recovery_retry_delay_s: 1.0` 控制 1、2、4、8、16 秒的退避（上限 30 秒）。
-用户等待期间不计时。旧 turn 无法确认结束、工具结果未知、机器人仍在运动、任务已撤销或
-停车失败时不自动续跑；重试耗尽后退出，由任务驱动器执行停车清理。日志中的
-`codex_idle_timeout`、`codex_recovery`、`codex_recovery_exhausted` 分别记录超时、恢复尝试和耗尽。
-用户消息与自动观测在同一 turn 中共用投递锁，等待锁后自动观测合并到最新状态。
-自动投递在等待 `steer` RPC 前预占响应名额，RPC 期间新到的模型完成通知不会被确认回包覆盖。
-动作完成反馈仍可绕过周期送图门限，避免因等待下一次模型输出而滞留。
-`codex_steer_started`、`codex_steer_ack`、`codex_steer_failed`、`codex_steer_cancelled`
-记录来源、turn、观测/动作 ID 和 RPC 耗时；`codex_response_ready` 记录模型响应完成的序号。
-`codex_steer_ack` 只表示 RPC 接受输入，不表示模型已经处理或输出；可用响应序号在 RPC
-前后的变化识别状态切换。上述日志不保存图像正文或用户消息正文。
-待送画面的队列容量为 1，`robot.observation_window_frames` 将服务端普通 RGB 缓存限制为
-16 或 32 帧（默认 16）。相机仍只保存最新一组 RGB-D，里程计配对另有 4096 条样本。
+启动提示、新用户指令、普通工具返回和异步动作完成反馈附带可用的当前前向缓存图。
+`observe_node(place)` 返回历史地点图时，将它与附带的当前图分别标注。
+`observe_forward` 保留：不停车，运动期间也可调用，返回新鲜 RGB、位姿、起点距离及动作状态。
+没有按时间向 Planner 推图的流程；相机独立线程持续采集，界面刷新也不向模型注入图像。
+
+异步运动工具返回 `status=running` 和 `action_id`。运行器按
+`robot.status_poll_interval_s` 查询不含图像的 `go2__action_status`。
+这个“周期更新”只更新运行器里的动作状态，不读取相机、不向模型发送仍在运行的重复通知。
+只有新增完成、失败或取消结果才投递一次反馈，并在这次事件中附带可用的当前缓存图；
+Codex 使用 steer，Claude 使用消息，兼容 API 在下一次请求中加入反馈。
+未投递完成结果保留到投递，动作执行期间可继续推理、主动观察，或结束响应等待完成。
+新 `navigate_relative` 可抢占旧动作；`navigate_relative(0, 0)` 提前停车但不撤销任务。
+`navigate_to_node` 完成反馈保留压缩后的计划与实测路线，不能用计划路线代替实测证据。
+没有独立的语义偏航检测器；Planner 若等待完成而不主动观察，途中不会自动开展视觉路线审查。
+
+相机失效时控制器停止运动，超过等待预算后保持停止并报告状态；Planner 可主动重试观察。
+附图从当前缓存读取，不等待下一帧，不以补拍阻塞运动完成。停稳确认和用户消息仍由运行器管理。
+Codex 静默恢复保留原线程和实际动作反馈，并在恢复事件中附带可用当前图，不重放运动命令。
+
+普通图像保留数量由 `observation_window_frames` 控制，兼容 API 的对话图片历史由
+`planner_history_images` 控制。两者不控制模型推理频率。
 起点、自动转弯节点和显式 `annotate_node` 的图像单独固定。自动转弯节点保留首次
 匹配成功的位姿配对帧，重复经过不替换；没有匹配帧时不生成图像。显式标注仍可指定
 新的地点参考帧。开启画面保存后，监控每秒尝试将这些帧归档为
@@ -853,7 +830,7 @@ Codex 的 `planner.codex_idle_timeout_s` 默认是 20 秒：无有效模型输�
 已归档的地点帧和已有任务日志不自动删除。监控的 `has_image` 按服务端实际文件是否存在返回。
 地点坐标、轨迹与 RGB 缓存分开：同一会话所有指令共用地点图、连续轨迹和坐标系，
 节点 ID、名称、返程锚点及地点参考帧跨指令保留；新指令可沿历史路径导航到旧节点。
-节点 0 和起点距离始终指向会话最初的起点。暂停和人工接管本身不使地图失效，
+节点 0 和起点距离始终指向会话最初的起点。暂停本身不使地图失效；人工接管会结束任务，
 期间持续记录连续里程计；坐标系变化、里程计中断等实际错误仍使地图失效，恢复指令不会清除。
 每轮的累计地图快照与关键帧保存在磁盘供前端回看。服务重启后不自动恢复磁盘地图，
 不同会话的坐标不可混用。
@@ -866,10 +843,9 @@ Go2 示例配置将兼容 API 的 `planner.context_budget_tokens` 设为 24000�
 `context_compaction` 及本次压缩的 `duration_s`，便于区分压缩等待与运动停滞。
 这不是 Codex/Claude 的逐张图片硬上限：SDK 内部历史由各自运行时管理，不能像兼容 API
 的本地请求那样直接删除旧图。服务端删除普通帧也不表示能撤回模型服务已经接收的图像。
-同步调用在运动结束后等待新帧；异步动作完成结果不等待补拍，运行器读取最新缓存并单独投递图像。
+底层运动完成不等待补拍；Planner 工具层和完成反馈事件附带可用的当前缓存图。
 执行层在抢占、接管、结束时停车，运行器在等待用户回复前调用内部 `confirm_stop` 确认停稳；
-这些操作不通过观察工具。配置启用的几何净空检查在前进控制循环中直接使用深度缓存，
-不增加 Planner 查询往返，数据过时或净空未知时暂停/拒绝运动。结束时由 Planner 在 `terminate_episode` 中传入
+这些操作不通过观察工具。RGB 数据过期时暂停运动，结束时由 Planner 在 `terminate_episode` 中传入
 `success`，原始 Planner 判定保存在 `result.json` 的 `stop.success`。每条指令结束后，
 用户还需在对话区域选择成功或失败；只有 Planner 显式成功终止且用户核实成功，
 最终评测才记为成功。核实后异步生成 `report-N.html` 和 `report-N.json`，包含任务
@@ -951,12 +927,12 @@ Go2 `launch` 不接受 `--gpus` 或 `--episodes`。VLA 自动启动的 GPU 在�
 
 1. 选择平坦、前方及旋转范围均已确认净空的受控区域，确认人工急停可用。
    核对相机外参、通道尺寸、源时间延迟上界和低速限值；确认旋转净空后设置
-   `rotation_clearance_confirmed: true`。预先记录本次实际距离、角度及返回位置的
+   配置的三轴速度上下限。预先记录本次实际距离、角度及返回位置的
    允许误差，使用地面标记、尺量和朝向标记独立核验，不只相信 odom 自报到达。
    地点沿用仿真的关键位置逻辑：保留起点，行进至少 1 m 后方向变化达到 45°
    可触发转弯建点；直路和原地旋转不建点。语义地标通过 `annotate_node` 创建，
-   0.75 m 内复用已有节点。短程测试中靠得很近的两个标记可能共用一个地点。先按机器人既有方式准备站立/高层运动，遥控归零后再启动服务。
-2. 按第 6 节启动 Go2 服务并运行预检。`sdk_ready`、`rgbd_ready`、
+   配置的吸附半径内复用已有节点。短程测试中靠得很近的两个标记可能共用一个地点。先按机器人既有方式准备站立/高层运动，遥控归零后再启动服务。
+2. 按第 6 节启动 Go2 服务并运行预检。`sdk_ready`、`rgb_ready`、
    `odometry_ready`、`control_ready` 必须为 true，源年龄在 `[0,max_age_s]` 内，
    无 `sensor_error`，服务尚未被任务占用；基础模式工具数量为 9。
    预检对 odom 缺失仅给警告，验收时仍必须将其视为未通过。
@@ -1020,9 +996,7 @@ print(root)
 每次调用写成 `r = call(...)`，避免控制台直接打印整张图的编码。结束会话时调用
 `r = call("terminate_episode", where="here")`，确认停止后执行
 `quit_heartbeat.set()`。任务结束、取消或故障锁定后，需检查现场、重启
-Go2 服务并重新建立会话。人工接管后，任务窗口会调用 `resume_task`，
-使用原 `task_id` 和新的 `new_task_id` 恢复自主导航。直接调用 API 时，
-恢复成功后使用新 ID 发送心跳和工具请求。
+Go2 服务并重新建立会话。人工接管结束后当前任务终止，不调用 `resume_task`。
 
 ### 7.3 基础工具与地点返回
 
@@ -1032,11 +1006,11 @@ Go2 服务并重新建立会话。人工接管后，任务窗口会调用 `resum
 
 | 顺序 | 控制台调用或操作 | 通过条件 |
 | --- | --- | --- |
-| 1 | `r = call("planner_observation")`（内部送图接口，非 Planner 工具） | 前图方向正确，图像/位姿配对状态明确；内部读取缓存不停车、不等下一帧，时效正常。 |
+| 1 | `r = call("observe_forward")` | 前图方向正确，图像/位姿配对状态明确；内部读取缓存不停车、不等下一帧，时效正常。 |
 | 2 | `r = call("navigate_relative", turn_deg=0, distance_m=0.10)`，再调用 `turn_deg=10, distance_m=0` | 尺量前进方向/距离、左转符号及角度正确；odom 连续，实际误差在预定范围内，两次均确认停止。 |
 | 3 | 运动执行中并发请求新的 `navigate_relative` | 旧动作返回取消，新动作确认停车后从实际位姿执行；旧动作不恢复。 |
-| 4 | `r = call("scan_surroundings", turn_deg=90)` | 连续左转到指定角度并停在终点朝向，实际转动与图像方向一致，确认停稳；异步模式期间自动送图，同步模式附起点和终点图。 |
-| 5 | `r = call("planner_observation")`（内部送图接口，非 Planner 工具），随后 `r = call("annotate_node", name="验收起点", caption="地面标记", clause=1)` | 记录返回的整数地点编号；返回值仅含地点 ID、名称和状态；锚点内部保存为当前实测位置。 |
+| 4 | `r = call("scan_surroundings", turn_deg=90)` | 连续左转到指定角度并停在终点朝向，实际转动与图像方向一致，确认停稳；期间可主动 observe_forward，Planner 工具反馈附可用当前缓存图。 |
+| 5 | `r = call("observe_forward")`，随后 `r = call("annotate_node", name="验收起点", caption="地面标记", clause=1)` | 记录返回的整数地点编号；返回值仅含地点 ID、名称和状态；锚点内部保存为当前实测位置。 |
 | 6 | 在已确认净空的区域依次调用 `navigate_relative`：`turn_deg=0, distance_m=0.80`，以及 `turn_deg=90, distance_m=0.80` | 实际走出 L 形路线；在末端标注“验收终点”，编号必须与起点不同。 |
 | 7 | `r = call("navigate_to_node", target="验收起点")`，随后按终点编号再次调用 | 实际经过原拐角，无切角；分别到标注锚点，`arrived` 和 `stop_confirmed` 均为 true。尺量返回误差满足预定标准。 |
 | 8 | `r = call("observe_node")`，再按起点编号调用 `observe_node(place=编号)` | 列表不带图，地点编号稳定；回看为原始图像与采样信息，不移动、不拍新图。 |
@@ -1052,7 +1026,7 @@ Go2 服务并重新建立会话。人工接管后，任务窗口会调用 `resum
 | 项目 | 操作 | 通过条件 |
 | --- | --- | --- |
 | 取消 | 在上述转动中调用 `r = call("cancel_motion")`，停稳后再次请求移动。 | 转动停止且确认停稳；后续请求无位移，不自动恢复朝向。 |
-| 人工接管 | 在转动中操作实际遥控器的接管按键或摇杆，再归零。 | 停止并记录 `takeover_reason`；归零、心跳恢复、再次请求移动都不续跑。 |
+| 人工接管 | 在转动中发送接管开始事件，再发送结束事件。 | 停止并记录 `takeover_reason`；结束事件、心跳恢复、再次请求移动都不续跑。 |
 | 心跳超时 | 在转动中执行 `quit_heartbeat.set()`，Go2 服务与 DDS 保持运行。 | 超过 `heartbeat_timeout_s` 后按控制周期进入停车，确认停稳并撤销任务。 |
 | 相机失效 | 在转动中断开 D455 数据连接，保留 Go2 服务和 DDS。 | 数据失效/超龄后确认停稳，任务保持等待；恢复采集和新鲜图像后由 Planner 重规划，旧动作不自行续跑。 |
 | 停止未确认 | 机器人已经实际静止后，短暂中断 DDS 链路、保持 HTTP 可达，再请求 `terminate_episode`。 | 返回 `stop_unconfirmed`、`stop_confirmed=false`、`ended=false`，服务锁定；恢复链路后仍拒绝运动。不要在运动中切断控制链路做此项。 |
@@ -1103,14 +1077,14 @@ Go2 服务并重新建立会话。人工接管后，任务窗口会调用 `resum
 
 1. `odometry_source: sdk` 订阅实际 `position` 和 IMU yaw，转换为启动局部连续位姿；
    仍支持 `external` 模式，来源不能混写。位置/yaw 跳变使数据失效，不自动改原点。
-2. 映射 SDK/D455 源时间戳，拒绝重复刷新、倒退/突跳、跨域 RGB-D 配对和过期数据；
+2. 映射 SDK/D455 源时间戳，拒绝重复刷新、时间倒退/突跳和过期数据；
    使用有误差上界的历史位姿插值/最近邻配对，VLA 必须取得有效配对。
 3. `navigate_by_instruction` 使用单前图调用 `/predict`，绑定任务、请求、图像和
    位姿；推理时保持停止，丢弃过期/漂移/取消结果，限长执行后停稳再推理。
    基础动作、相对动作和 VLA 都共用 SDK 速度控制和停止确认。
 4. 转向停稳后只用深度源采样时间晚于停止确认的帧放行前进，等待受
    `frame_timeout_s` 限制；不把晚收到的转向前帧当作新深度。
-5. 遥控接管和外部接管通知会暂停自主导航，保留任务窗口，可在停稳后提交新指令恢复。
+5. 遥控接管和外部接管通知会取消自主导航，在接管结束后结束任务。
    VLA 单前向模型验收与执行门禁已实现。
 6. 任务级 odom 轨迹、自动整数地点、`annotate_node`、`navigate_to_node` 与地点图像回看已实现。
 
@@ -1120,26 +1094,25 @@ Go2 服务并重新建立会话。人工接管后，任务窗口会调用 `resum
 主机单调时钟不会直接相减。SDK 位置是估计反馈，可能漂移，不是 SLAM 地图。
 
 `scan_surroundings(turn_deg)` 由 Planner 选择方向及角度，单段连续转动到终点后停车，不再固定每 90° 停拍或强制完整一圈。
-中途自动送图；Planner 可用 `navigate_relative(0, 0)` 抢占并提前停车。模型响应有延迟，应预先选定有限扇区。
+中途可主动调用 `observe_forward` 观察；Planner 可用 `navigate_relative(0, 0)` 抢占并提前停车。模型响应有延迟，应预先选定有限扇区。
 `scan_surroundings` 已实现；未实现的是可选四视角 VLA 自动使用扫描图的输入适配，
-不影响当前单前向 VLA 链路。其他未实现的功能包括：SLAM/地图工具、复用其他驱动的 RGB-D
+不影响当前单前向 VLA 链路。其他未实现的功能包括：SLAM/地图工具、复用其他驱动的 RGB
 输出、独立于 Python 的机器人端断链停车保障、相机/控制
-自动恢复及无重启连续任务。当前控制器的软件深度几何避障已移除。
+自动恢复及无重启连续任务。当前配置不启用可选的深度几何净空检查，运动使用 Unitree 避障接口。
 
 代码接通与物理效果验收分开：当前验证使用模拟 SDK、测量反馈、模型和本机 HTTP；
 尚未进行 Go2/D455 真机运动、真实相机场景的单前向导航效果或从零安装三套环境
 的完整验收。4B 权重的连续单前图推理已通过烟测，见第 4.5 节；烟测不等于场景验收。`vla_waypoint_scale: [1,1,1]` 是名义不缩放，需要结合真实模型与
 Go2 执行标定，不能宣称已获得可靠导航效果。
 
-`rotation_clearance_confirmed: false` 仍拒绝转向和扫描，需现场确认后再启用；
 机器人端已有保护和人工急停需要现场确认，不依赖 Python 进程崩溃后再发送停止。
 图像安装外参、通道尺寸、速度和停止阈值同样需要现场填写并验证。
 
 
 ### 相机就绪与只读诊断
 
-机器人任务始终启用 RGB-D；Planner 在开放用户指令输入前检查 RGB-D 就绪。
-相机失效后运动会先停车，并在 `feedback_recovery_timeout_s` 内等待新鲜反馈。
+机器人任务始终启用 RGB；Planner 在开放用户指令输入前检查 RGB 就绪。
+相机失效后运动会先停车，并在 `frame_timeout_s` 内等待新鲜反馈。
 超出当前动作的恢复等待窗口后，任务仍保持原地等待，由运行器持续取图；新鲜图像恢复后
 Planner 再决定下一步，不因缺图直接结束巡逻。物理断连造成采集进程退出时，需要先恢复采集进程。
 无相机的只读 SSH 诊断使用 `--feedback-only` 或 `--check-ssh`，不会开放运动任务。

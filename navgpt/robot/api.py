@@ -23,7 +23,7 @@ from .policy import NAVIGATION_FAILURE_LIMIT
 from .feedback import motion_summary
 from .config import config_digest, sdk_status_ready
 from .places import Places, compact_trajectory, xy, distance
-from .sensors import OdometryNotReady, RGBDNotReady
+from .sensors import OdometryNotReady, RGBNotReady
 
 
 logger = logging.getLogger(__name__)
@@ -44,7 +44,6 @@ class Robot:
         self.task_success = None
         self.navigation_failures = 0
         self.no_progress_baseline = controller.no_progress_count
-        self.turn_capture_start = 0
         self.evidence = OrderedDict()
         self.pinned_evidence = {}
         self.next_observation = 0
@@ -199,7 +198,7 @@ class Robot:
         while True:
             try:
                 frame, pose = self.sensors.fresh(self.controller.cfg['max_age_s'], require_pose=require_pose)
-            except (RGBDNotReady, OdometryNotReady) as exc:
+            except (RGBNotReady, OdometryNotReady) as exc:
                 if isinstance(exc, OdometryNotReady) and not self.controller.wait_for_ssh_pose:
                     raise
                 waiting_reason = str(exc)
@@ -214,7 +213,7 @@ class Robot:
                 raise InterruptedError('superseded by a newer navigate_relative request')
             remaining = frame_deadline - time.monotonic()
             if remaining <= 0:
-                raise RGBDNotReady(waiting_reason)
+                raise RGBNotReady(waiting_reason)
             self.controller.cancelled.wait(min(remaining, self.controller.cfg['period_s']))
         out = BytesIO()
         Image.fromarray(frame.rgb).save(out, format='PNG')
@@ -222,15 +221,17 @@ class Robot:
         now = time.monotonic()
         heading = state['rpy'][2] if state and now - state['received'] <= self.controller.cfg['max_age_s'] else None
         observation = dict(heading_rad=heading,
-                    capabilities=dict(forward_clearance='forward_clearance' in self.controller.cfg,
-                                      max_lateral_distance_m=self.controller.cfg.get('max_lateral_distance_m', .30)),
+                    capabilities=dict(velocity_limits=self.controller.cfg['velocity_limits'],
+                                      minimum_motion=dict(turn_deg=self.controller.cfg['min_turn_deg'],
+                                                          forward_m=self.controller.cfg['min_forward_m'],
+                                                          lateral_m=self.controller.cfg['min_lateral_m'])),
                     heading_source='SDK IMU reception-time context', sampled_ms=frame.sampled_ms,
                     time_domain=frame.time_domain, received_monotonic=frame.received,
                     intrinsics=frame.intrinsics, camera_to_body=frame.camera_to_body.tolist(),
                     # This is reception-time context, not a device-time synchronized pose.
                     pose_context=asdict(pose) if pose else None,
                     pose_context_fresh=bool(pose and now - pose.received <= self.controller.cfg['max_age_s']),
-                    sampled_monotonic=frame.sampled_monotonic, depth_sampled_monotonic=frame.depth_sampled_monotonic, clock_error_s=frame.clock_error_s,
+                    sampled_monotonic=frame.sampled_monotonic, clock_error_s=frame.clock_error_s,
                     paired_pose=asdict(paired[0]) if paired else None,
                     pose_pairing=paired[1] if paired else 'unavailable',
                     pose_pair_max_error_s=paired[2] if paired else None)
@@ -281,8 +282,8 @@ class Robot:
                         caption=label.get('caption',''),historical=True,
                         rgb=base64.b64encode(read_frame(record['location'])).decode())
 
-    def planner_observation(self):
-        """Read the latest fresh RGB-D cache without stopping or waiting for a new frame."""
+    def observe_current(self):
+        """Read the latest fresh RGB cache without stopping or waiting for a new frame."""
         try:
             observation = self.observe_forward(deadline=time.monotonic(), remember=not self.controller.ended)
         except RuntimeError as exc:
@@ -293,7 +294,7 @@ class Robot:
             observation = dict(observation_available=False, observation_error=str(exc), historical=False,
                                frame_source_age_s=(now-frame.sampled_monotonic if frame and frame.sampled_monotonic is not None else None),
                                frame_receive_age_s=(now-frame.received if frame else None),
-                               rgbd_last_rejection=self.sensors.rgbd_rejection)
+                               rgb_last_rejection=self.sensors.rgb_rejection)
         return self.observation_state(observation)
 
     def observation_state(self, observation):
@@ -325,7 +326,7 @@ class Robot:
                                at_start=distance_m <= tolerance)
         return observation
 
-    def monitor(self, task_id, image=True, turn_cursor=None):
+    def monitor(self, task_id, image=True):
         """Read cached sensors and task memory without capture, heartbeat or motion."""
         owner = self.monitor_owner
         if not task_id or task_id != owner[0]:
@@ -363,24 +364,13 @@ class Robot:
                       max_age_s=c.cfg['max_age_s'], motion_active=c.lease.locked(),
                       ended=c.ended, cancelled=c.cancelled.is_set(), locked=c.locked,
                       takeover_reason=c.takeover_reason,
+                      takeover_finished=c.takeover_finished.is_set(),
+                      takeover_started_at=c.takeover_started_at, takeover_finished_at=c.takeover_finished_at,
                       sensor_error=self.sensors.error,
                       stop=c.last_stop, **map_data)
         battery_snapshot = getattr(c.sdk, 'battery_snapshot', None)
         result.update(battery_snapshot() if battery_snapshot else
                       dict(battery_percent=None, battery_age_s=None))
-        if c.cfg.get('turn_diagnostics', False):
-            remote_received = getattr(c.sdk, 'remote_received', None)
-            control_received = getattr(c.sdk, 'control_received', None)
-            result['turn_diagnostics_status'] = dict(
-                sdk_error=getattr(c.sdk, 'fault', None),
-                control_fault=getattr(c.sdk, 'control_fault', None),
-                takeover_reason=c.takeover_reason,
-                remote_feedback_age_s=now-remote_received if remote_received is not None else None,
-                control_feedback_age_s=now-control_received if control_received is not None else None,
-            )
-            capture_since = getattr(c.sdk, 'capture_since', None)
-            if turn_cursor is not None and capture_since is not None:
-                result['turn_capture'] = capture_since(max(self.turn_capture_start, turn_cursor))
         if image and frame is not None:
             try:
                 out = BytesIO()
@@ -401,39 +391,40 @@ class Robot:
 
     def health(self):
         c = self.controller
-        rgbd_retryable = False
+        rgb_retryable = False
         try:
             self.sensors.fresh(c.cfg['max_age_s'], require_pose=False)
-            rgbd, reason = True, None
+            rgb, reason = True, None
         except RuntimeError as exc:
-            rgbd, reason = False, str(exc)
-            rgbd_retryable = isinstance(exc, RGBDNotReady)
+            rgb, reason = False, str(exc)
+            rgb_retryable = isinstance(exc, RGBNotReady)
         frame, pose = self.sensors.snapshot()
         state = c.sdk.snapshot()
         now = time.monotonic()
         odometry = bool(pose and 0 <= now-pose.received <= c.cfg['max_age_s'] and not self.sensors.error)
         sdk = bool(state and 0 <= now-state.get('sampled_monotonic', state['received']) <= c.cfg['max_age_s'] and sdk_status_ready(state, c.cfg))
-        paired = self.sensors.pair(frame) if frame is not None and rgbd and odometry else None
+        paired = self.sensors.pair(frame) if frame is not None and rgb and odometry else None
         tools = tool_names(c.cfg.get('vla_enabled', False))
-        remote_ready = c.sdk.remote_ready() if hasattr(c.sdk, 'remote_ready') else False
-        required_remote = c.cfg.get('require_remote_feedback', True)
         control_error = None
         if hasattr(c.sdk, 'control_unavailable_reason'):
             control_error = c.sdk.control_unavailable_reason()
             control_ready = control_error is None
         else:
             control_ready = (c.sdk.control_ready() if hasattr(c.sdk, 'control_ready')
-                             else not required_remote or remote_ready)
-        return dict(control_ready=control_ready, require_remote_feedback=required_remote,
-                    control_error=control_error, remote_error=getattr(c.sdk, 'remote_error', None),
+                             else True)
+        return dict(control_ready=control_ready,
+                    control_error=control_error,
                     place_navigation_valid=self.places.active and not bool(self.places.error) and
                                            not (c.cancelled.is_set() or c.locked or c.ended),
-                    place_error=self.places.error, remote_ready=remote_ready, takeover_reason=c.takeover_reason, name='go2', platform='go2', config_digest=config_digest(c.cfg), functions=['go2__' + t for t in tools] +
-                    ['go2__start_action', 'go2__planner_observation', 'go2__confirm_stop', 'go2__heartbeat', 'go2__update_odometry',
-                     'go2__task_state', 'go2__begin_task', 'go2__manual_takeover', 'go2__resume_task'],
+                    place_error=self.places.error, takeover_reason=c.takeover_reason,
+                    takeover_finished=c.takeover_finished.is_set(),
+                    takeover_started_at=c.takeover_started_at, takeover_finished_at=c.takeover_finished_at,
+                    name='go2', platform='go2', config_digest=config_digest(c.cfg), functions=['go2__' + t for t in tools] +
+                    ['go2__start_action', 'go2__confirm_stop', 'go2__heartbeat', 'go2__update_odometry',
+                     'go2__action_status', 'go2__task_state', 'go2__begin_task', 'go2__manual_takeover', 'go2__resume_task'],
                     tools=list(tools), pose_pair_ready=paired is not None,
                     pose_pair_max_error_s=paired[2] if paired else None,
-                    rgbd_age_s=now-frame.sampled_monotonic if frame and frame.sampled_monotonic is not None else None,
+                    rgb_age_s=now-frame.sampled_monotonic if frame and frame.sampled_monotonic is not None else None,
                     odometry_age_s=now-pose.received if pose else None,
                     sdk_age_s=now-state.get('sampled_monotonic', state['received']) if state else None,
                     odometry_source=c.cfg.get('odometry_source', 'external'),
@@ -441,18 +432,18 @@ class Robot:
                     ssh_pose_rejection=getattr(c.sdk, 'pose_rejection', None),
                     vla_enabled=c.cfg.get('vla_enabled', False),
                     vla_url=self.vla.url if self.vla else None,
-                    rgbd_ready=rgbd, rgbd_retryable=rgbd_retryable,
-                    rgbd_wait_timeout_s=c.cfg['frame_timeout_s'],
-                    rgbd_last_rejection=self.sensors.rgbd_rejection if rgbd_retryable else None,
+                    rgb_ready=rgb, rgb_retryable=rgb_retryable,
+                    rgb_wait_timeout_s=c.cfg['frame_timeout_s'],
+                    rgb_last_rejection=self.sensors.rgb_rejection if rgb_retryable else None,
                     odometry_ready=odometry,
-                    sdk_ready=sdk, motion_ready=rgbd and odometry and sdk and control_ready and not
+                    sdk_ready=sdk, motion_ready=rgb and odometry and sdk and control_ready and not
                     (c.locked or c.cancelled.is_set() or c.ended), slam=False,
                     locked=c.locked, ended=c.ended, cancelled=c.cancelled.is_set(),
                     task_claimed=self.task_id is not None, sensor_error=reason, stop=c.last_stop)
 
-    def call(self, fn, inputs, *, include_observation=True):
+    def call(self, fn, inputs, *, include_observation=False):
         if fn in ('go2__manual_takeover', 'go2__begin_task', 'go2__resume_task',
-                  'go2__heartbeat', 'go2__update_odometry', 'go2__task_state'):
+                  'go2__heartbeat', 'go2__update_odometry', 'go2__task_state', 'go2__action_status'):
             return self._call(fn, inputs)
         with self.task_lock:
             if self.task_id is None or inputs.get('task_id') != self.task_id:
@@ -474,7 +465,8 @@ class Robot:
                 self._navigation_result(result)
                 raw = {key: result[key] for key in ('status', 'reason', 'moves', 'trajectory', 'predictions',
                                                      'planned_trajectory', 'target_xy', 'next_waypoint',
-                                                     'final_pose', 'stop_confirmed', 'stop_reason') if key in result}
+                                                     'final_pose', 'stop_confirmed', 'stop_reason',
+                                                     'requested_motion', 'target_motion') if key in result}
                 raw.update(tool=fn, task_id=self.task_id, recorded_at=time.time())
                 try:
                     with self.journal_lock, (self.diagnostics_dir / f'motion_{self.task_id}.jsonl').open('a') as journal:
@@ -552,10 +544,10 @@ class Robot:
             active = next((v for v in self.actions.values() if v['status'] == 'running'), None)
             if name != 'navigate_relative' and active:
                 return dict(status='busy', action_id=active['action_id'], tool=active['tool'],
-                            reason='scan is still running; continue waiting for completion in automatic observations; '
+                            reason='scan is still running; wait for the action completion feedback; use observe_forward to inspect the current view; '
                                    'do not repeat the scan or send a zero-distance navigate_relative to wait'
                             if active['tool'] == 'scan_surroundings' else
-                                   'action is still running; continue waiting for completion in automatic observations')
+                                   'action is still running; wait for the action completion feedback; use observe_forward to inspect the current view')
             self.next_action += 1
             identity = self.next_action
             record = dict(action_id=identity, tool=name, status='running', inputs=arguments,
@@ -586,10 +578,10 @@ class Robot:
                               finished_monotonic=time.monotonic())
         threading.Thread(target=run, name=f'go2-action-{identity}', daemon=True).start()
         return dict(status='running', action_id=identity, tool=name,
-                    reason='scan runs asynchronously; continue waiting for completion in automatic observations; '
+                    reason='scan runs asynchronously; wait for the action completion feedback; use observe_forward to inspect the current view; '
                            'do not repeat the scan or send a zero-distance navigate_relative to wait'
                     if name == 'scan_surroundings' else
-                           'action runs asynchronously; measured results arrive in automatic observations')
+                           'action runs asynchronously; measured results arrive in action status feedback')
 
     def _navigation_result(self, result):
         with self.task_lock:
@@ -616,22 +608,25 @@ class Robot:
         task_id = inputs.pop('task_id', None)
         if fn == 'go2__manual_takeover':
             source = inputs.get('source')
-            if set(inputs) != {'source'} or not isinstance(source, str) or not 1 <= len(source.strip()) <= 128:
-                raise ValueError('manual takeover requires a source string of 1..128 characters')
-            c.manual_takeover('manual takeover: ' + source)
-            return dict(cancelled=c.cancelled.is_set(), locked=c.locked, reason=c.takeover_reason)
+            active = inputs.get('active', True)
+            if (set(inputs) - {'source', 'active'} or type(active) is not bool
+                    or not isinstance(source, str) or not 1 <= len(source.strip()) <= 128):
+                raise ValueError('manual takeover requires source and an optional boolean active')
+            if active:
+                c.manual_takeover('manual takeover: ' + source)
+            else:
+                c.manual_takeover_ended()
+            return dict(cancelled=c.cancelled.is_set(), locked=c.locked, reason=c.takeover_reason,
+                        takeover_finished=c.takeover_finished.is_set())
         if fn == 'go2__begin_task':
             with self.task_lock:
                 if not isinstance(task_id, str) or not task_id:
                     raise ValueError('begin_task requires a task_id')
-                # Claim a paused startup only on an explicit instruction. Recovery
-                # still goes through resume_task's stop and neutral-input checks.
+                # Claim a startup takeover only to record its end; the task
+                # runner will not start the Planner or resume motion.
                 paused = inputs.get('accept_takeover') is True and bool(c.takeover_reason)
                 if self.task_id is not None or c.ended or ((c.locked or c.cancelled.is_set()) and not paused):
                     raise ValueError('service already claimed, ended, cancelled or locked')
-                capture_since = getattr(c.sdk, 'capture_since', None)
-                if c.cfg.get('turn_diagnostics', False) and capture_since is not None:
-                    self.turn_capture_start = capture_since(None)['next_cursor']
                 self.task_id = task_id
                 self.no_progress_baseline = c.no_progress_count
                 self.task_ids.add(task_id)
@@ -700,10 +695,16 @@ class Robot:
                 return c.stop()
             finally:
                 c.lease.release()
-        if fn == 'go2__planner_observation':
+        if fn == 'go2__action_status':
+            if task_id is None or task_id != self.task_id:
+                raise ValueError('task ownership required')
             if inputs:
-                raise ValueError('planner_observation accepts no parameters')
-            return self.planner_observation()
+                raise ValueError('action_status accepts no parameters')
+            return self.observation_state({})
+        if fn == 'go2__observe_forward':
+            if inputs:
+                raise ValueError('observe_forward accepts no parameters')
+            return self.observe_current()
         if fn == 'go2__observe_node':
             if set(inputs) - {'place', 'offset'}:
                 raise ValueError('observe_node accepts only an optional place ID')
@@ -713,7 +714,7 @@ class Robot:
                 raise ValueError('Go2 VLA bridge is disabled')
             if set(inputs) != {'instruction'}:
                 raise ValueError('instruction is required')
-            deadline = time.monotonic() + c.cfg['vla_call_timeout_s']
+            deadline = time.monotonic() + c.cfg['action_timeout_s']
             result = self.vla.run(inputs['instruction'], task_id, self.observe_forward)
             return self.attach_observation(result, deadline=deadline) if include_observation else result
         if fn == 'go2__navigate_relative':
@@ -751,6 +752,8 @@ class Robot:
                 c.heartbeat()
                 cancelled = c.cancelled.is_set()
                 return dict(ended=c.ended, cancelled=cancelled, takeover_reason=c.takeover_reason,
+                            takeover_finished=c.takeover_finished.is_set(),
+                            takeover_started_at=c.takeover_started_at, takeover_finished_at=c.takeover_finished_at,
                             cancel_reason=(c.cancel_reason or self.places.error) if cancelled else None,
                             control_fault=getattr(c.sdk, 'control_fault', None))
         if fn == 'go2__update_odometry':
@@ -815,10 +818,8 @@ def make_server(robot, host, port):
             elif url.path == '/monitor':
                 query = parse_qs(url.query)
                 try:
-                    cursor = int(query['turn_cursor'][0]) if 'turn_cursor' in query else None
                     self.send(robot.monitor(query.get('task_id', [''])[0],
-                                            image=query.get('image', ['1'])[0] != '0',
-                                            turn_cursor=cursor))
+                                            image=query.get('image', ['1'])[0] != '0'))
                 except ValueError as exc:
                     self.send({'error': str(exc)}, 409)
             elif url.path == '/monitor/keyframe':

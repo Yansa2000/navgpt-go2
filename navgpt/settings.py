@@ -257,9 +257,8 @@ class Settings:
             if not cfg.robot_instruction.strip():
                 raise SettingsError("robot.instruction is required")
             cfg.verb_prefix = 'go2'
-            cfg.go2_observation_hz = robot.get('observation_hz', 1.0)
+            cfg.go2_status_poll_interval_s = robot.get('status_poll_interval_s', 1.0)
             cfg.go2_observation_window_frames = robot.get('observation_window_frames', 16)
-            cfg.go2_observation_min_interval_s = robot.get('observation_min_interval_s', 3.0)
             cfg.go2_planner_history_images = robot.get('planner_history_images', 4)
             cfg.go2_vla_enabled = robot.get('vla_enabled', False)
             if type(cfg.go2_vla_enabled) is not bool:

@@ -64,8 +64,8 @@ class SourceTimeTests(unittest.TestCase):
         self.assertEqual(sdk.snapshot()['received'], before)
         self.assertEqual(len(sensors.history), 2)
 
-    def test_sdk_clock_reset_and_pose_jump_invalidate_feedback(self):
-        for second in (self.state(sec=9), self.state(nano=100_000_000, x=30)):
+    def test_sdk_clock_reset_invalidates_feedback(self):
+        for second in (self.state(sec=9),):
             sdk, sensors = self.sdk()
             with patch('time.monotonic', return_value=1000.):
                 sdk._state(self.state())
@@ -100,22 +100,6 @@ class SourceTimeTests(unittest.TestCase):
         sensors.invalidate_pose()
         self.assertIsNone(sensors.pair(frame))
 
-    def test_wireless_axes_and_keys_latch_takeover_even_after_release(self):
-        for axes, keys in (([.2,0,0,0],0),([0,0,0,0],32),([float('nan'),0,0,0],0)):
-            sdk, _ = self.sdk()
-            sdk.takeover = threading.Event()
-            sdk.takeover_handler = lambda reason: events.append(reason)
-            sdk.takeover_reason = sdk.remote_received = None
-            events = []
-            sdk._remote(SimpleNamespace(lx=0,ly=0,rx=0,ry=0,keys=0))
-            self.assertTrue(sdk.remote_ready())
-            self.assertFalse(sdk.takeover.is_set())
-            sdk._remote(SimpleNamespace(**dict(zip(('lx','ly','rx','ry'),axes)),keys=keys))
-            sdk._remote(SimpleNamespace(lx=0,ly=0,rx=0,ry=0,keys=0))
-            self.assertTrue(sdk.takeover.is_set())
-            self.assertEqual(len(events),1)
-            sdk.remote_received = time.monotonic()-10
-            self.assertFalse(sdk.remote_ready())
 
     def test_external_input_cannot_override_sdk_odometry_source(self):
         sensors = Sensors(fixture.config())
@@ -130,7 +114,7 @@ class FeedbackSDK(SDK):
         self.speed_factor = speed_factor
         self.velocity = self.yaw_speed = 0.
         self.x = self.y = self.yaw = 0.
-        self.depth_sample_time = None
+        self.rgb_sample_time = None
         self.moves, self.state = [], None
         self.mutex = threading.Lock()
         self.quit = threading.Event()
@@ -151,8 +135,7 @@ class FeedbackSDK(SDK):
                 self.sensors.update_odometry(self.x,self.y,self.yaw,'test-odom',now-.001, source='sdk')
             with self.sensors.lock:
                 frame = self.sensors.frame or fixture.frame()
-                self.sensors.frame = replace(frame, received=now, sampled_monotonic=now-.001,
-                                             depth_sampled_monotonic=self.depth_sample_time or now-.001)
+                self.sensors.frame = replace(frame, received=now, sampled_monotonic=self.rgb_sample_time or now-.001)
 
     def snapshot(self):
         with self.mutex:
@@ -177,9 +160,9 @@ class VLABridgeTests(unittest.TestCase):
     def setUp(self):
         self.cfg = fixture.config()
         self.cfg.update(period_s=.002, max_age_s=.5, stop_hold_s=.005, stop_timeout_s=.15,
-                        frame_timeout_s=.3, vla_call_timeout_s=7., vla_max_cycles=1,
-                        max_velocity_mps=1., max_yaw_rps=4., action_timeout_s=5.,
-                        position_tolerance_m=.015, rotation_clearance_confirmed=True)
+                        frame_timeout_s=.3, vla_max_cycles=1, heartbeat_timeout_s=30.,
+                        velocity_limits=dict(forward_mps=[-.3,1.],lateral_mps=[-.15,.15],yaw_rps=[-4.,4.]), action_timeout_s=5.,
+                        position_tolerance_m=.015)
         self.sensors = Sensors(self.cfg)
         self.sdk = FeedbackSDK(self.sensors)
         self.addCleanup(self.sdk.close)
@@ -215,37 +198,33 @@ class VLABridgeTests(unittest.TestCase):
     def navigate(self):
         return self.robot.call('go2__navigate_by_instruction', {'task_id':'task','instruction':'向前到门口'})
 
-    def test_relative_turn_enforces_minimum_in_both_directions(self):
-        self.cfg['turn_yaw_gain'] = 2.0
-        for requested in (1.0, -1.0, 0.0):
+    def test_relative_turn_does_not_enlarge_requested_angle(self):
+        self.cfg['turn_yaw_gain'] = 2.
+        for requested in (4., -4., 0.):
             with self.subTest(requested=requested):
                 self.c.heartbeat()
-                result = self.robot.call('go2__navigate_relative', dict(task_id='task', turn_deg=requested, distance_m=0.0))
-                self.assertEqual(result['status'], 'succeeded', result['reason'])
-                actual = result['actual_turn_deg']
-                if requested:
-                    self.assertGreaterEqual(math.copysign(1.0, requested) * actual,
-                                            self.cfg['relative_min_turn_deg'])
-                else:
-                    self.assertEqual(actual, 0.0)
+                result = self.robot.call('go2__navigate_relative', dict(task_id='task', turn_deg=requested, distance_m=0.))
+                self.assertEqual(result['status'], 'succeeded', result)
+                self.assertAlmostEqual(result['actual_turn_deg'], requested,
+                                       delta=math.degrees(self.cfg['yaw_tolerance_rad']) + .5)
 
-    def test_old_depth_delivered_after_turn_never_authorizes_forward(self):
+    def test_old_rgb_delivered_after_turn_never_authorizes_forward(self):
         self.cfg['frame_timeout_s'] = .035
         self.cfg['max_age_s'] = 3.
-        self.sdk.depth_sample_time = time.monotonic()-.01
+        self.sdk.rgb_sample_time = time.monotonic()-.01
         out = self.robot.call('go2__navigate_relative',dict(task_id='task',turn_deg=10.,distance_m=.1))
         self.assertEqual(out['status'],'partial',out)
-        self.assertIn('depth sampled after turn',out['reason'])
+        self.assertIn('RGB sampled after turn',out['reason'])
         self.assertTrue(any(yaw for _,yaw in self.sdk.moves))
         self.assertFalse(any(vx for vx,_ in self.sdk.moves))
         self.assertTrue(out['stop_confirmed'])
 
-    def test_new_source_depth_releases_forward_after_turn(self):
+    def test_new_source_rgb_releases_forward_after_turn(self):
         out = self.robot.call('go2__navigate_relative',dict(task_id='task',turn_deg=10.,distance_m=.1))
         self.assertEqual(out['status'],'succeeded',out['reason'])
         self.assertTrue(any(vx for vx,_ in self.sdk.moves))
 
-    def test_manual_takeover_discards_prediction_and_explicit_resume_rotates_owner(self):
+    def test_manual_takeover_discards_prediction_and_finishes_without_resume(self):
         entered, release = threading.Event(), threading.Event()
         original = self.request
         def delayed(endpoint,data=None):
@@ -275,51 +254,14 @@ class VLABridgeTests(unittest.TestCase):
         self.assertFalse(self.robot.monitor('task', image=False)['ended'])
         self.assertEqual(self.robot.call('go2__terminate_episode', {'task_id':'task'})['status'], 'cancelled')
         self.c.takeover_stop.join(timeout=.5)
-        self.robot.call('go2__resume_task', {'task_id':'task','new_task_id':'next'})
-        with self.assertRaisesRegex(ValueError, 'ownership'):
-            self.robot.call('go2__navigate_relative', {'task_id':'task','turn_deg':0,'distance_m':.1})
-        self.assertIsNone(self.robot.monitor('next', image=False)['takeover_reason'])
-        self.assertTrue(self.robot.health()['motion_ready'])
-        resumed = self.robot.call('go2__navigate_relative',
-                                  dict(task_id='next', turn_deg=0., distance_m=.05))
-        self.assertEqual(resumed['status'], 'succeeded', resumed['reason'])
+        self.robot.call('go2__manual_takeover', {'source': 'operator application', 'active': False})
+        state = self.robot.call('go2__task_state', {'task_id': 'task'})
+        self.assertTrue(state['takeover_finished'])
+        self.assertTrue(state['ended'])
+        with self.assertRaisesRegex(RuntimeError, 'manual takeover ends'):
+            self.robot.call('go2__resume_task', {'task_id': 'task', 'new_task_id': 'next'})
+        self.assertFalse(self.sdk.moves)
 
-    def test_wireless_takeover_during_relative_motion_stops_and_latches(self):
-        self.sdk.cfg = self.cfg
-        self.sdk.takeover = threading.Event()
-        self.sdk.takeover_handler = self.c.manual_takeover
-        self.sdk.takeover_reason = self.sdk.remote_received = None
-        results = []
-        worker = threading.Thread(target=lambda: results.append(self.c.execute(0, 100)))
-        worker.start()
-        deadline = time.monotonic()+1
-        while not self.sdk.moves and time.monotonic() < deadline:
-            time.sleep(.002)
-        self.assertTrue(self.sdk.moves)
-        SDK._remote(self.sdk,SimpleNamespace(lx=.5,ly=0,rx=0,ry=0,keys=0))
-        worker.join(timeout=.5)
-        self.assertFalse(worker.is_alive())
-        before = len(self.sdk.moves)
-        SDK._remote(self.sdk,SimpleNamespace(lx=0,ly=0,rx=0,ry=0,keys=0))
-        self.c.heartbeat()
-        self.c.execute(0, .1)
-        self.assertEqual(before,len(self.sdk.moves))
-        self.assertEqual(results[0]['status'],'cancelled')
-        self.assertTrue(results[0]['stop_confirmed'])
-        self.assertEqual(self.sdk.velocity,0.)
-        self.c.takeover_stop.join(timeout=.5)
-        SDK._remote(self.sdk,SimpleNamespace(lx=.5,ly=0,rx=0,ry=0,keys=0))
-        with self.assertRaisesRegex(RuntimeError, 'last wireless input was active'):
-            self.robot.call('go2__resume_task', {'task_id':'task','new_task_id':'next'})
-        self.assertTrue(self.c.cancelled.is_set())
-        SDK._remote(self.sdk, SimpleNamespace(lx=0, ly=0, rx=0, ry=0, keys=0))
-        self.sdk.remote_received -= 10
-        self.cfg['require_remote_feedback'] = True
-        with self.assertRaisesRegex(RuntimeError, 'required wireless feedback is stale'):
-            self.robot.call('go2__resume_task', {'task_id':'task','new_task_id':'next'})
-        self.cfg['require_remote_feedback'] = False
-        self.robot.call('go2__resume_task', {'task_id':'task','new_task_id':'next'})
-        self.assertFalse(self.c.cancelled.is_set())
 
     def test_completed_instruction_allows_new_owner_but_cancelled_instruction_does_not(self):
         stopped = self.robot.call('go2__terminate_episode', {'task_id': 'task'})
@@ -362,7 +304,8 @@ class VLABridgeTests(unittest.TestCase):
         self.assertTrue(self.sdk.moves)
         self.assertFalse(any(yaw for _, yaw in self.sdk.moves))
         self.assertTrue(fixture.motion_record(self.robot)['predictions'][0]['reference']['pose'])
-        self.assertIn('observation',out)
+        self.assertNotIn('observation',out)
+        self.assertIn('rgb',self.robot.call('go2__observe_forward',{'task_id':'task'}))
         self.assertFalse(self.c.ended)
         self.assertEqual([r[0] for r in self.requests], ['/info','/reset','/predict'])
 
@@ -389,17 +332,16 @@ class VLABridgeTests(unittest.TestCase):
         self.assertEqual(fixture.motion_record(self.robot)['predictions'][0]['waypoint_index'], 3)
         self.assertEqual(fixture.motion_record(self.robot)['predictions'][0]['navigation'], self.navigation)
 
-    def test_vla_short_waypoint_uses_velocity_floor_and_stops(self):
-        self.cfg.update(max_velocity_mps=.3, vla_position_gain=2.,
-                        vla_min_velocity_mps=.2)
+    def test_vla_uses_shared_velocity_limits_and_slows_near_target(self):
+        self.cfg['position_gain'] = 2.
+        self.cfg['velocity_limits']['forward_mps'] = [-.1,.2]
         result = self.navigate()
         self.assertEqual(result['status'], 'succeeded', result.get('reason'))
-        self.assertTrue(result['stop_confirmed'])
         forward = [row['vx'] for row in fixture.motion_record(self.robot)['moves'] if row['vx'] > 0]
         self.assertTrue(forward)
-        self.assertGreaterEqual(min(forward), .2)
-        self.assertLessEqual(max(forward), .3)
-        self.assertAlmostEqual(self.sensors.pose.x, .125, delta=.02)
+        self.assertLess(min(forward), .2)
+        self.assertLessEqual(max(forward), .2)
+        self.assertTrue(result['stop_confirmed'])
 
     def test_model_stop_is_only_a_suggestion(self):
         self.navigation = [[0.,0.,0.]]*8
@@ -409,19 +351,30 @@ class VLABridgeTests(unittest.TestCase):
         self.assertFalse(self.sdk.moves)
         self.assertFalse(self.c.ended)
 
-    def test_expired_prediction_is_discarded_without_motion(self):
+    def test_prediction_within_request_budget_has_no_separate_age_limit(self):
         original = self.request
         def delayed(endpoint,data=None):
             if endpoint == '/predict':
                 time.sleep(.05)
             return original(endpoint,data)
-        self.cfg['vla_prediction_max_age_s'] = .01
         self.bridge.request.side_effect = delayed
         out = self.navigate()
-        self.assertEqual(out['status'],'failed',out)
-        self.assertIn('expired',out['reason'])
-        self.assertFalse(self.sdk.moves)
-        time.sleep(.06)
+        self.assertEqual(out['status'], 'succeeded', out)
+        self.assertTrue(self.sdk.moves)
+
+    def test_request_deadline_discards_late_prediction(self):
+        original = self.request
+        self.cfg['vla_request_timeout_s'] = .03
+        def delayed(endpoint, data=None):
+            if endpoint == '/predict':
+                time.sleep(.1)
+            return original(endpoint, data)
+        self.bridge.request.side_effect = delayed
+        result = self.navigate()
+        self.assertEqual(result['status'], 'failed', result)
+        self.assertIn('timeout', result['reason'])
+        self.assertTrue(any(endpoint == '/cancel' for endpoint, _ in self.requests))
+        time.sleep(.12)
         self.assertFalse(self.sdk.moves)
 
     def test_cancel_interrupts_inference_and_late_reply_never_moves(self):
@@ -499,9 +452,9 @@ class VLABridgeTests(unittest.TestCase):
         self.assertIn('backward',out['reason'])
         self.assertFalse(self.sdk.moves)
 
-    def test_vla_prefix_ignores_geometric_obstacle_depth(self):
+    def test_vla_prefix_requires_only_rgb(self):
         with self.sensors.lock:
-            self.sensors.frame = replace(self.sensors.frame,depth=np.full((12,16),.4))
+            self.assertFalse(hasattr(self.sensors.frame, 'depth'))
         out = self.navigate()
         self.assertEqual(out['status'],'succeeded',out)
         self.assertTrue(self.sdk.moves)
@@ -538,30 +491,26 @@ class VLABridgeTests(unittest.TestCase):
             worker.join(timeout=1)
             server.server_close()
 
-    def test_small_turn_reaches_minimum_in_both_directions(self):
-        self.cfg.update(vla_min_turn_deg=15.0, turn_yaw_gain=2.0, vla_position_gain=2.0)
+    def test_vla_small_turn_is_not_forced_to_fifteen_degrees(self):
+        self.cfg.update(turn_yaw_gain=2., position_gain=2.)
         for direction in (1, -1):
-            with self.subTest(direction=direction):
-                self.navigation = [[i*.125, direction*i*.01, 0.] for i in range(8)]
-                start_yaw = self.sensors.pose.yaw
-                self.c.heartbeat()
-                result = self.navigate()
-                self.assertEqual(result['status'], 'succeeded', result['reason'])
-                actual_turn = angle(self.sensors.pose.yaw - start_yaw)
-                self.assertGreaterEqual(direction * math.degrees(actual_turn), 15.0)
+            self.navigation = [[i*.125, direction*i*.01, 0.] for i in range(8)]
+            self.c.heartbeat()
+            result = self.navigate()
+            self.assertEqual(result['status'], 'succeeded', result)
+            self.assertLess(abs(result['actual_turn_deg']), 10.)
 
-    def test_large_lateral_prediction_executes_only_bounded_turn_then_replans(self):
+    def test_lateral_prediction_executes_full_turn_then_forward(self):
+        self.cfg.update(position_gain=2., turn_yaw_gain=4.)
         self.navigation = [[0.,i*.125,0.] for i in range(8)]
         result = self.navigate()
-        self.assertEqual(result['status'],'succeeded',result['reason'])
-        self.assertGreater(self.sensors.pose.yaw,.4)
-        self.assertLessEqual(self.sensors.pose.yaw,self.cfg['vla_max_turn_rad']+.03)
-        self.assertTrue(all(vx == 0 for vx,_ in self.sdk.moves))
+        self.assertEqual(result['status'], 'succeeded', result)
+        self.assertGreater(result['actual_turn_deg'],85.)
+        self.assertTrue(any(vx > 0 for vx,_ in self.sdk.moves))
         self.assertTrue(result['continuation_required'])
 
     def test_null_turn_limit_runs_full_predicted_turn_and_forward(self):
-        self.cfg.update(vla_max_turn_rad=None, confirm_motion_stop=False,
-                        turn_yaw_gain=4., min_turn_yaw_rps=.35)
+        self.cfg.update(confirm_motion_stop=False, turn_yaw_gain=4.)
         self.navigation = [[0., i * .125, 0.] for i in range(8)]
         out = self.navigate()
         self.assertEqual(out['status'], 'succeeded', out.get('reason'))
@@ -570,53 +519,27 @@ class VLABridgeTests(unittest.TestCase):
         self.assertTrue(out['stop_command_sent'])
         self.assertIsNone(out['stop_confirmed'])
 
-    def test_stalled_vla_turn_replans_from_a_new_post_stop_frame(self):
-        self.cfg.update(turn_no_progress_timeout_s=.08, turn_progress_min_deg=2.)
-        self.navigation = [[0., i*.125, 0.] for i in range(8)]
-        move = self.sdk.move
-        stop_times = []
-        stop = self.c.motion_stop
-        def record_stop(deadline=None):
-            result = stop(deadline)
-            stop_times.append(time.monotonic())
-            self.assertTrue(result['stop_confirmed'])
-            return result
-
-        def limit_turn(vx, yaw):
-            move(vx, 0. if yaw and self.sensors.pose.yaw >= .08 else yaw)
-
-        def predict(endpoint, data=None):
-            if endpoint == '/predict' and any(name == '/predict' for name, _ in self.requests):
-                self.navigation = [[i*.125, 0., 0.] for i in range(8)]
-            return self.request(endpoint, data)
-
-        with patch.object(self.sdk, 'move', side_effect=limit_turn), \
-                patch.object(self.c, 'motion_stop', side_effect=record_stop), \
-                patch.object(self.bridge.request, 'side_effect', predict):
-            result = self.navigate()
-
-        self.assertEqual(result['status'], 'succeeded', result['reason'])
-        self.assertEqual(result['cycles'], 1)
-        first, second = fixture.motion_record(self.robot)['predictions']
-        self.assertIn('no turn progress', first['motion_reason'])
-        self.assertEqual(result['no_progress_count'], 1)
-        self.assertGreater(second['reference']['sampled_monotonic'], stop_times[0])
-        self.assertGreater(second['reference']['pose']['yaw'], first['reference']['pose']['yaw'] + .05)
-        self.assertTrue(any(vx > 0 for vx, _ in self.sdk.moves))
-
-    def test_repeated_vla_turn_stall_returns_partial_without_forward_motion(self):
-        self.cfg.update(turn_no_progress_timeout_s=.03, turn_progress_min_deg=2.)
+    def test_vla_stall_uses_shared_deadline_without_hidden_replanning(self):
+        self.cfg['action_timeout_s'] = .15
         self.navigation = [[0., i*.125, 0.] for i in range(8)]
         with patch.object(self.sdk, 'move', return_value=0):
             result = self.navigate()
-        self.assertEqual(result['status'], 'partial')
+        self.assertEqual(result['status'], 'failed', result)
+        self.assertIn('timeout', result['reason'])
+        self.assertEqual(result['vla_request_count'], 1)
         self.assertTrue(result['stop_confirmed'])
+
+    def test_vla_timeout_does_not_advance_to_forward_motion(self):
+        self.cfg['action_timeout_s'] = .15
+        self.navigation = [[0., i*.125, 0.] for i in range(8)]
+        with patch.object(self.sdk, 'move', return_value=0):
+            result = self.navigate()
+        self.assertEqual(result['status'], 'failed', result)
         self.assertEqual(result['cycles'], 0)
-        self.assertEqual(len(fixture.motion_record(self.robot)['predictions']), 2)
-        self.assertEqual(result['no_progress_count'], 2)
+        self.assertEqual(len(fixture.motion_record(self.robot)['predictions']), 1)
         self.assertTrue(all(move['vx'] == 0 for move in fixture.motion_record(self.robot)['moves']))
 
-    def test_pose_drift_discards_prediction(self):
+    def test_small_pose_drift_keeps_reference_target(self):
         original = self.request
         def drift(endpoint,data=None):
             if endpoint == '/predict':
@@ -626,8 +549,8 @@ class VLABridgeTests(unittest.TestCase):
             return original(endpoint,data)
         self.bridge.request.side_effect = drift
         result = self.navigate()
-        self.assertIn('moved',result['reason'])
-        self.assertFalse(self.sdk.moves)
+        self.assertEqual(result['status'], 'succeeded', result)
+        self.assertTrue(self.sdk.moves)
 
     def test_relative_also_executes_through_robot_service(self):
         before = self.sensors.pose.x

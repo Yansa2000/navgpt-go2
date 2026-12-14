@@ -26,9 +26,8 @@ class Pose:
 
 
 @dataclass(frozen=True)
-class RGBD:
+class RGBFrame:
     rgb: np.ndarray
-    depth: np.ndarray
     intrinsics: dict
     camera_to_body: np.ndarray
     sampled_ms: float
@@ -36,13 +35,12 @@ class RGBD:
     received: float
     sampled_monotonic: float | None = None
     clock_error_s: float = 0.0
-    depth_sampled_monotonic: float | None = None
     pairing_clock: str | None = None
     pairing_stamp: float | None = None
     pairing_error_s: float = 0.0
 
 
-class RGBDNotReady(RuntimeError):
+class RGBNotReady(RuntimeError):
     """No frame currently meets the freshness checks."""
 
 
@@ -81,7 +79,7 @@ class SDKOdometry:
     """SDK estimated position and IMU yaw in a startup-local frame, never a map."""
     def __init__(self, sensors, config):
         self.sensors, self.cfg = sensors, config
-        self.origin = self.previous = None
+        self.origin = None
         self.frame_id = 'go2-odom-' + uuid.uuid4().hex
 
     def update(self, state):
@@ -89,15 +87,6 @@ class SDKOdometry:
         yaw, stamp = state['rpy'][2], state['sampled_monotonic']
         if not all(math.isfinite(v) for v in (x, y, yaw, stamp)):
             raise RuntimeError('SDK odometry contains nonfinite feedback')
-        if self.previous is not None:
-            px, py, heading, previous_stamp = self.previous
-            dt = stamp-previous_stamp
-            distance = math.hypot(x-px, y-py)
-            turn = abs(math.atan2(math.sin(yaw-heading), math.cos(yaw-heading)))
-            if (dt <= 0 or distance > self.cfg['odometry_jump_margin_m'] + self.cfg['odometry_max_speed_mps']*dt
-                    or turn > self.cfg['odometry_jump_margin_rad'] + self.cfg['odometry_max_yaw_rps']*dt):
-                raise RuntimeError('SDK odometry discontinuity; check reference and restart service')
-        self.previous = x, y, yaw, stamp
         self.origin = self.origin or (x, y, yaw)
         ox, oy, heading = self.origin
         dx, dy = x-ox, y-oy
@@ -119,7 +108,7 @@ class Sensors:
         self.lock = threading.Lock()
         self.frame = self.pose = None
         self.error = None
-        self.rgbd_rejection = None
+        self.rgb_rejection = None
         self.odometry_listener = None
         self.invalid_listener = None
 
@@ -162,14 +151,6 @@ class Sensors:
                 self.error = 'odometry frame changed; restart service after checking reference'
             if self.last_pose_stamp is not None and sampled_monotonic <= self.last_pose_stamp:
                 raise ValueError('out-of-order odometry sample')
-            if self.cfg and self.pose and self.pose.frame_id == frame_id:
-                dt = sampled_monotonic-self.pose.received
-                distance = math.hypot(x-self.pose.x, y-self.pose.y)
-                turn = abs(math.atan2(math.sin(yaw-self.pose.yaw), math.cos(yaw-self.pose.yaw)))
-                if (distance > self.cfg['odometry_jump_margin_m'] + self.cfg['odometry_max_speed_mps']*dt or
-                        turn > self.cfg['odometry_jump_margin_rad'] + self.cfg['odometry_max_yaw_rps']*dt):
-                    self.error = 'odometry discontinuity; check reference and restart service'
-                    raise RuntimeError(self.error)
             self.reference, self.last_pose_stamp = frame_id, sampled_monotonic
             self.pose = pose
             self.history.append(pose)
@@ -222,21 +203,16 @@ class Sensors:
             raise RuntimeError(self.error)
         if require_frame:
             if frame is None:
-                raise RGBDNotReady('RGB-D awaiting first valid frame')
+                raise RGBNotReady('RGB awaiting first valid frame')
             sampled = frame.sampled_monotonic
             if sampled is None and self.cfg:
-                raise RuntimeError('RGB-D source clock is not mapped')
+                raise RuntimeError('RGB source clock is not mapped')
             source_age = now - (sampled if sampled is not None else frame.received)
             received_age = now - frame.received
             if not 0 <= source_age <= max_age or not 0 <= received_age <= max_age:
-                raise RGBDNotReady(
-                    f'RGB-D frame stale or timestamp invalid (source age {source_age:.3f}s, '
+                raise RGBNotReady(
+                    f'RGB frame stale or timestamp invalid (source age {source_age:.3f}s, '
                     f'receive age {received_age:.3f}s, limit {max_age:g}s)')
-            if frame.depth_sampled_monotonic is not None:
-                depth_age = now - frame.depth_sampled_monotonic
-                if not 0 <= depth_age <= max_age:
-                    raise RGBDNotReady(
-                        f'depth source sample stale or timestamp invalid (age {depth_age:.3f}s, limit {max_age:g}s)')
         if require_pose and (pose is None or not 0 <= now-pose.received <= max_age):
             raise OdometryNotReady('continuous odometry unavailable or stale')
         return frame, pose
@@ -261,11 +237,8 @@ class D455:
             cfg.enable_device(self.config['serial'])
         width, height, fps = (int(self.config[k]) for k in ('width', 'height', 'fps'))
         cfg.enable_stream(rs.stream.color, width, height, rs.format.rgb8, fps)
-        cfg.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
-        profile = pipeline.start(cfg)
+        pipeline.start(cfg)
         self.pipeline = pipeline
-        scale = profile.get_device().first_depth_sensor().get_depth_scale()
-        align = rs.align(rs.stream.color)
         mapper = ClockMapper(self.sensors.cfg.get('camera_time_latency_bound_s', .02),
                              self.sensors.cfg.get('clock_jump_s', .5))
 
@@ -276,30 +249,25 @@ class D455:
                     if not ready:
                         continue
                     received = time.monotonic()
-                    frames = align.process(raw)
-                    color, depth = frames.get_color_frame(), frames.get_depth_frame()
-                    if not color or not depth:
+                    color = raw.get_color_frame()
+                    if not color:
                         continue
-                    sampled_ms, depth_ms = float(color.get_timestamp()), float(depth.get_timestamp())
+                    sampled_ms = float(color.get_timestamp())
                     domain = str(color.get_frame_timestamp_domain())
-                    if domain != str(depth.get_frame_timestamp_domain()) or abs(sampled_ms-depth_ms)/1000 > self.sensors.cfg.get('rgbd_max_skew_s', .03):
-                        raise RuntimeError('RGB/depth timestamps or domains do not match')
                     sampled = mapper.map(sampled_ms/1000, received, domain)
                     if sampled is None:
                         continue
-                    depth_sampled = sampled + (depth_ms-sampled_ms)/1000
-                    if received-min(sampled, depth_sampled) > self.sensors.cfg.get('max_age_s', .3):
-                        self.sensors.rgbd_rejection = 'discarded stale local RGB-D sample'
+                    if received-sampled > self.sensors.cfg.get('max_age_s', .3):
+                        self.sensors.rgb_rejection = 'discarded stale local RGB sample'
                         continue
-                    intr = depth.profile.as_video_stream_profile().intrinsics
-                    frame = RGBD(np.asanyarray(color.get_data()).copy(),
-                                 np.asanyarray(depth.get_data()).astype(float)*scale,
+                    intr = color.profile.as_video_stream_profile().intrinsics
+                    frame = RGBFrame(np.asanyarray(color.get_data()).copy(),
                                  dict(fx=intr.fx, fy=intr.fy, cx=intr.ppx, cy=intr.ppy,
                                       distortion_model=str(intr.model), coefficients=list(intr.coeffs)),
-                                 transform, sampled_ms, domain, received, sampled, mapper.bound, depth_sampled)
+                                 transform, sampled_ms, domain, received, sampled, mapper.bound)
                     with self.sensors.lock:
                         self.sensors.frame = frame
-                        self.sensors.rgbd_rejection = None
+                        self.sensors.rgb_rejection = None
             except Exception as exc:
                 if not self.quit.is_set():
                     self.sensors.error = 'D455 capture failed: '+str(exc)

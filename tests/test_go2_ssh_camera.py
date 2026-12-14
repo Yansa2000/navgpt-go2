@@ -1,4 +1,4 @@
-"""Lossless RGB-D decoding, source age and truncated stream regressions."""
+"""Lossless RGB decoding, source age and truncated stream regressions."""
 import io
 import json
 import struct
@@ -22,16 +22,16 @@ class SSHCameraTests(unittest.TestCase):
         self.camera = SSHCamera(self.sensors, dict(width=2, height=1, camera_to_body=np.eye(4).tolist()),
                                 SimpleNamespace(_clock_bounds=lambda received: (-100., .002)))
 
-    def packet(self, age=.05, sequence=1, sampled_ms=1000., domain="0", depth_offset=0.):
+    def packet(self, age=.05, sequence=1, sampled_ms=1000., domain="0"):
         import zlib
         sampled = time.monotonic()+100-age
-        metadata = dict(protocol=1, sequence=sequence, width=2, height=1, sampled_ms=sampled_ms,
-                        sampled_remote=sampled, depth_remote=sampled+depth_offset,
-                        scale=.001, time_domain=domain,
+        metadata = dict(protocol=2, sequence=sequence, width=2, height=1, sampled_ms=sampled_ms,
+                        sampled_remote=sampled,
+                        time_domain=domain,
                         intrinsics=dict(fx=100., fy=100., cx=1., cy=0.,
                                         distortion_model='distortion.None', coefficients=[0.]*5))
         header = json.dumps(metadata).encode()
-        pixels = bytes([1, 2, 3, 4, 5, 6])+np.array([1000, 2345], dtype='<u2').tobytes()
+        pixels = bytes([1, 2, 3, 4, 5, 6])
         payload = zlib.compress(pixels)
         return struct.pack('!II', len(header), len(payload))+header+payload
 
@@ -63,11 +63,11 @@ class SSHCameraTests(unittest.TestCase):
         self.camera.receive(io.BytesIO(self.packet()))
         frame, _ = self.sensors.snapshot()
         np.testing.assert_array_equal(frame.rgb, [[[1, 2, 3], [4, 5, 6]]])
-        np.testing.assert_allclose(frame.depth, [[1., 2.345]])
+        self.assertFalse(hasattr(frame, 'depth'))
         self.assertAlmostEqual(frame.clock_error_s, self.sensors.cfg['camera_time_latency_bound_s']+.002)
 
     def test_bad_frame_is_dropped_and_the_capture_loop_recovers(self):
-        for bad_frame in (dict(age=2.), dict(age=-.1), dict(depth_offset=-.1)):
+        for bad_frame in (dict(age=2.), dict(age=-.1)):
             with self.subTest(bad_frame=bad_frame), patch('time.monotonic', return_value=1000.):
                 self.setUp()
                 stream = io.BytesIO(self.packet(**bad_frame) + self.packet(sequence=2, sampled_ms=1033.))
@@ -78,9 +78,9 @@ class SSHCameraTests(unittest.TestCase):
                     receive(stream)
                     if self.camera.sequence == 1:
                         self.assertIsNone(self.sensors.frame)
-                        self.assertIn('discarded SSH RGB-D frame 1', self.sensors.rgbd_rejection)
+                        self.assertIn('discarded SSH RGB frame 1', self.sensors.rgb_rejection)
                     else:
-                        self.assertIsNone(self.sensors.rgbd_rejection)
+                        self.assertIsNone(self.sensors.rgb_rejection)
                         self.camera.quit.set()
 
                 with patch.object(self.camera, 'receive', side_effect=receive_and_check):
@@ -93,6 +93,17 @@ class SSHCameraTests(unittest.TestCase):
     def test_truncated_packet_never_replaces_frame(self):
         with self.assertRaisesRegex(RuntimeError, 'closed'):
             self.camera.receive(io.BytesIO(self.packet()[:-1]))
+        self.assertIsNone(self.sensors.frame)
+
+    def test_old_rgbd_protocol_requires_onboard_program_upgrade(self):
+        packet = self.packet()
+        header_size, payload_size = struct.unpack('!II', packet[:8])
+        header = json.loads(packet[8:8+header_size])
+        header['protocol'] = 1
+        header = json.dumps(header).encode()
+        legacy = struct.pack('!II', len(header), payload_size) + header + packet[8+header_size:]
+        with self.assertRaisesRegex(ValueError, 'protocol 2 required; rebuild'):
+            self.camera.receive(io.BytesIO(legacy))
         self.assertIsNone(self.sensors.frame)
 
     def test_paced_camera_requests_one_packet_at_a_time_even_after_stale_frame(self):

@@ -820,8 +820,7 @@ def mcp_env_for(cfg: RunConfig, live_dir: Path | None,
         env = {**child_env(), "NAVGPT_SERVER_URL": cfg.env_url, "NAVGPT_CONDITION": cfg.condition,
                "NAVGPT_GO2_TOOL_TIMEOUT_S": str(cfg.go2_tool_timeout_s),
                "NAVGPT_GO2_ASYNC_ACTIONS": "1",
-               "NAVGPT_GO2_OBSERVATION_HZ": str(cfg.go2_observation_hz),
-               "NAVGPT_GO2_OBSERVATION_MIN_INTERVAL_S": str(cfg.go2_observation_min_interval_s),
+               "NAVGPT_GO2_STATUS_POLL_INTERVAL_S": str(cfg.go2_status_poll_interval_s),
                "NAVGPT_GO2_PLANNER_HISTORY_IMAGES": str(cfg.go2_planner_history_images),
                "NAVGPT_CODEX_AUTO_COMPACT_TOKENS": str(cfg.codex_auto_compact_tokens)}
     if labels_path is not None:

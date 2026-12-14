@@ -114,16 +114,10 @@ class Places:
                     return  # A snapshot may race with the next validated SDK callback.
                 if dt == 0 and pose == previous:
                     return
-                turn = abs(math.atan2(math.sin(pose.yaw-previous.yaw),math.cos(pose.yaw-previous.yaw)))
-                displacement = distance(xy(pose), xy(previous))
-                ssh_pose = self.cfg.get('transport') == 'ssh' and pose.source == 'sdk'
                 gap = dt > self.cfg['max_age_s']
-                if (dt <= 0 or (gap and not ssh_pose) or
-                        displacement > self.cfg['odometry_jump_margin_m']+self.cfg['odometry_max_speed_mps']*dt or
-                        turn > self.cfg['odometry_jump_margin_rad']+self.cfg['odometry_max_yaw_rps']*dt):
-                    self.invalidate('odometry path discontinuity')
+                if dt <= 0:
                     return
-                if gap and displacement > min(self.cfg['odometry_jump_margin_m'], self.cfg['position_tolerance_m']):
+                if gap:
                     self.break_indices.append(len(self.path))
                 self.last_sample = pose
                 recorded = self.path[-1]
@@ -144,14 +138,15 @@ class Places:
             semantic_indices = tuple(self.semantic_indices)
             break_indices = tuple(self.break_indices)
         key = (len(path), path[-1] if path else None, semantic_indices, break_indices,
-               self.cfg['place_spacing_m'], self.cfg['place_snap_frac'], self.cfg['place_max_nodes'])
+               self.cfg['place_snap_radius_m'])
         # Serialize cache builders without holding the pose callback's path lock.
         with self.graph_lock:
             if self.graph_cache is None or self.graph_cache[0] != key:
-                graph = derive_places([xy(p) for p in path], self.cfg['place_spacing_m'],
-                                      self.cfg['place_snap_frac'], math.inf, self.cfg['place_max_nodes'],
+                graph = derive_places([xy(p) for p in path], self.cfg['place_snap_radius_m'],
+                                      1., math.inf, 0,
                                       axes=(0,1), details=True, turn_deg=45,
-                                      semantic_indices=semantic_indices, break_indices=break_indices)
+                                      semantic_indices=semantic_indices, break_indices=break_indices,
+                                      semantic_radius_m=self.cfg['place_snap_radius_m'])
                 self.graph_cache = key, graph
             return self.graph_cache[1]
 
@@ -260,12 +255,9 @@ class Places:
         path, labels, _, _ = self.snapshot()
         if place is None:
             nearest = min(listing['places'], key=lambda p:(p['straight_m'],p['id']))
-            if nearest['straight_m'] <= .75:
+            if nearest['straight_m'] <= self.cfg['place_snap_radius_m']:
                 pid = nearest['id']
             else:
-                cap = self.cfg['place_max_nodes']
-                if cap > 0 and len(listing['places']) >= cap:
-                    raise ValueError('place node limit reached')
                 self.semantic_indices.append(len(path)-1)
                 self.monitor_revision += 1
                 listing = self.listing()
@@ -302,7 +294,7 @@ class Places:
             return None
         node = min(self.graph(path)['nodes'],key=lambda n:distance(n['position'],[pose['x'],pose['y']]))
         gap = distance(node['position'],[pose['x'],pose['y']])
-        if gap > .75:
+        if gap > self.cfg['place_snap_radius_m']:
             return None  # A distant view is not evidence of this sparse place.
         with self.lock:
             old = self.frames.get(node['id'])
@@ -368,7 +360,7 @@ class Places:
             return dict(returned_to_waypoint=n,route=[],goal=goal,
                         points=[xy(p) for p in reversed(path[goal_index:])])
         listing=self.listing()
-        pid=self.resolve(target,listing['places'],spacing=self.cfg['place_spacing_m'])
+        pid=self.resolve(target,listing['places'],spacing=self.cfg['place_snap_radius_m'])
         route,route_m=place_route(graph,graph['current'],pid)
         if route is None:
             raise ValueError('no recorded route to place '+str(pid))
@@ -412,7 +404,7 @@ class Places:
                 points.append(goal)
             if pid == 0:
                 points = prune_route_loops(points, min(.12, self.cfg['position_tolerance_m']),
-                                           self.cfg['place_spacing_m'])
+                                           self.cfg['place_snap_radius_m'])
         return dict(went_to_place=pid, route=route, route_m=sum(distance(a,b) for a,b in zip(points,points[1:])),
                     goal=goal, points=points, arrival_tolerance_m=tolerance)
 

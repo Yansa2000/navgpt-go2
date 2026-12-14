@@ -60,6 +60,16 @@ def register(mcp, call, enter, frame, enable_vla=False):
         out = await asyncio.to_thread(call, endpoint,
                                       dict(arguments, task_id=os.environ.get('NAVGPT_ROBOT_TASK_ID')))
         out = dict(out)
+        if (name not in ('observe_forward', 'cancel_motion', 'terminate_episode')
+                and not out.get('ended') and not out.get('cancelled')
+                and out.get('status') != 'cancelled'
+                and (name == 'observe_node' or not out.get('rgb'))
+                and 'observation' not in out and not out.get('observation_error')):
+            try:
+                out['observation'] = await asyncio.to_thread(call, 'go2__observe_forward',
+                    dict(task_id=os.environ.get('NAVGPT_ROBOT_TASK_ID')))
+            except Exception as exc:
+                out['observation_error'] = str(exc)
         if name == 'annotate_node' and out.get('status') == 'succeeded' and os.environ.get('NAVGPT_GO2_ARCHIVE_DIR'):
             from .frame_store import save_frame
             try:
@@ -74,7 +84,7 @@ def register(mcp, call, enter, frame, enable_vla=False):
                 out['keyframe_saved'] = False
                 out['keyframe_error'] = str(exc)
         if not asynchronous and name in ('scan_surroundings', 'navigate_to_node'):
-            feedback = ('status', 'reason', 'stalled', 'no_progress_count', 'stop_confirmed', 'stop_reason', 'stop_command_sent', 'ended', 'success',
+            feedback = ('status', 'reason', 'requested_motion', 'target_motion', 'stalled', 'no_progress_count', 'stop_confirmed', 'stop_reason', 'stop_command_sent', 'ended', 'success',
                         'consecutive_navigation_failures', 'failure_limit_reached', 'failure_limit_reason')
             full = out
             out = {key: full[key] for key in (*feedback, 'arrived') if key in full}
@@ -98,28 +108,12 @@ def register(mcp, call, enter, frame, enable_vla=False):
             out = motion_summary(out)
         elif name == 'navigate_by_instruction':
             out = motion_summary(out)
-        # SDK backends reason again after MCP feedback. Supply a current view
-        # even for memory tools, without a model-selected observation call.
-        # Movement already captured a post-action frame; never capture it twice.
-        needs_image = (name not in ('cancel_motion', 'terminate_episode') and not out.get('ended')
-                       and out.get('status') != 'cancelled' and not out.get('observation_error')
-                       and 'observation' not in out)
-        if needs_image:
-            try:
-                out['observation'] = await asyncio.to_thread(
-                    call, 'go2__planner_observation',
-                    dict(task_id=os.environ.get('NAVGPT_ROBOT_TASK_ID')))
-            except Exception as exc:
-                out['observation_error'] = str(exc)
-
         content = []
         def unpack(observation, scan=False):
             observation = dict(observation)
             rgb = observation.pop('rgb', None)
             if not scan:
-                # Async completions are delivered by the runtime's observation
-                # stream, whose acknowledgement state is local to that process.
-                observation = observation_summary(observation, [] if os.environ.get('NAVGPT_GO2_ASYNC_ACTIONS') == '1' else None)
+                observation = observation_summary(observation)
             if rgb:
                 blob = base64.b64decode(rgb)
                 frame(blob, name)
@@ -143,10 +137,14 @@ def register(mcp, call, enter, frame, enable_vla=False):
                 out['observation'] = current
         if 'observation' in out:
             if name == 'observe_node':
-                content.append('自动提供的当前前向图：')
+                content.append('当前前向图：')
             out['observation'] = unpack(out['observation'])
         content.insert(0, json.dumps(out, ensure_ascii=False, separators=(',', ':')))
         return content
+
+    @mcp.tool(description=GO2_TOOL_DESCRIPTIONS['observe_forward'])
+    async def observe_forward() -> list:
+        return await invoke('observe_forward', {})
 
     @mcp.tool(description=GO2_TOOL_DESCRIPTIONS['observe_node'])
     async def observe_node(place: int | None = None, offset: int = 0) -> list:

@@ -3,7 +3,7 @@ import math
 
 
 def derive_places(path, spacing_m=2.5, snap_frac=0.6, jump_m=0.5, max_nodes=64, *, axes=(0, 2), details=False,
-                  turn_deg=None, turn_min_m=1.0, semantic_indices=(), break_indices=()):
+                  turn_deg=None, turn_min_m=1.0, semantic_indices=(), break_indices=(), semantic_radius_m=0.75):
     """Derive the place graph from an agent path. Pure function, no simulator.
 
     Nodes are DERIVED, never stored, because ``_agent_path`` is append-only within
@@ -100,12 +100,12 @@ def derive_places(path, spacing_m=2.5, snap_frac=0.6, jump_m=0.5, max_nodes=64, 
                 best, best_d = n, d
 
         semantic = i in semantic_indices
-        if best_d <= (0.75 if semantic else snap) and best["id"] != current:
+        if best_d <= (semantic_radius_m if semantic else snap) and best["id"] != current:
             if clean:
                 link(current, best["id"], arc, (left_index, i))
             best["visits"] += 1
             current, left_index, arc, clean = best["id"], i, 0.0, True
-        create = (best_d > (0.75 if semantic else spacing) and
+        create = (best_d > (semantic_radius_m if semantic else spacing) and
                   (semantic or turn_deg is None or turned))
         if create and (int(max_nodes) <= 0 or len(nodes) < int(max_nodes)):
             new = {"id": len(nodes), "position": list(map(float, path[i])),

@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 from tests import test_go2_robot as fixtures
 from navgpt.robot.api import Robot
-from navgpt.planner.observations import MotionObservationStream
+from navgpt.planner.motion_status import MotionStatusStream
 
 
 class StreamingRobotTests(unittest.TestCase):
@@ -37,13 +37,13 @@ class StreamingRobotTests(unittest.TestCase):
                                                         arguments=dict(turn_deg=0, distance_m=100)))
         self.assertEqual(first['status'], 'running')
         self.wait(lambda: bool(self.sdk.moves))
-        image = self.robot.planner_observation()
+        image = self.robot.call('go2__observe_forward', {'task_id':'task'})
         self.assertTrue(image['rgb'])
         self.assertEqual(image['actions'][0]['status'], 'running')
         second = self.robot.call('go2__start_action', dict(task_id='task', name='navigate_relative',
                                                          arguments=dict(turn_deg=0, distance_m=.3)))
         self.wait(lambda: all(a['status'] != 'running' for a in self.robot.actions.values()))
-        actions = self.robot.planner_observation()['actions']
+        actions = self.robot.observe_current()['actions']
         self.assertEqual(actions[0]['status'], 'cancelled', actions)
         self.assertEqual(actions[1]['status'], 'succeeded', actions)
         self.assertGreater(second['action_id'], first['action_id'])
@@ -73,7 +73,7 @@ class StreamingRobotTests(unittest.TestCase):
         with self.sensors.lock:
             self.sensors.frame = replace(self.sensors.frame, sampled_monotonic=time.monotonic()-100)
         before = self.sdk.stops
-        observation = self.robot.planner_observation()
+        observation = self.robot.observe_current()
         self.assertNotIn('rgb', observation)
         self.assertFalse(observation['observation_available'])
         self.assertIn('source age', observation['observation_error'])
@@ -124,7 +124,7 @@ class StreamingRobotTests(unittest.TestCase):
         for index in range(40):
             with self.sensors.lock:
                 self.sensors.frame = replace(self.sensors.frame, sampled_ms=1000 + index)
-            self.robot.planner_observation()
+            self.robot.observe_current()
         self.assertEqual(len(self.robot.evidence), 16)
         self.assertNotIn(pinned, self.robot.evidence)
         self.assertIn(pinned, self.robot.pinned_evidence)
@@ -243,12 +243,13 @@ class StreamingRobotTests(unittest.TestCase):
             adapter.prepare(cfg)
             ctx = EpisodeContext('Navigate using current images and action feedback.', 'Begin', 'qwen', 12,
                 None, {}, None, [], dict(NAVGPT_CONDITION='go2', NAVGPT_GO2_ASYNC_ACTIONS='1',
-                                        NAVGPT_GO2_OBSERVATION_HZ='50'), root, 10)
+                                        NAVGPT_GO2_STATUS_POLL_INTERVAL_S='.02'), root, 10)
             async def run():
                 with patch('mcp.ClientSession', Session), patch('mcp.client.stdio.stdio_client', stdio), \
                      patch.object(runtime, 'expected_tools', return_value=['navigate_relative', 'terminate_episode']), \
                      patch.object(runtime.httpx, 'AsyncClient', side_effect=client), \
-                     patch('navgpt.planner.observations._capture', side_effect=lambda _: robot.planner_observation()):
+                     patch('navgpt.planner.motion_status._capture', side_effect=lambda _: robot.call('go2__action_status', {'task_id':'task'})), \
+                     patch('navgpt.planner.motion_status._observation', side_effect=lambda _: robot.observe_current()):
                     return await asyncio.wait_for(adapter.run(ctx, sink), 4)
             result = asyncio.run(run())
             self.assertIsNone(result.error, result)
@@ -260,62 +261,45 @@ class StreamingRobotTests(unittest.TestCase):
 
 class StreamMailboxTests(unittest.IsolatedAsyncioTestCase):
     async def test_sampling_runs_while_inference_waits_and_mailbox_does_not_grow(self):
-        ctx = SimpleNamespace(mcp_env={'NAVGPT_CONDITION': 'go2', 'NAVGPT_GO2_ASYNC_ACTIONS': '1',
-                                      'NAVGPT_GO2_OBSERVATION_HZ': '100'}, timeout=10)
-        sink = MagicMock()
-        sequence = [0]
+        ctx=SimpleNamespace(mcp_env={'NAVGPT_CONDITION':'go2','NAVGPT_GO2_ASYNC_ACTIONS':'1',
+                                   'NAVGPT_GO2_STATUS_POLL_INTERVAL_S':'.01'},timeout=10)
+        sink=MagicMock()
+        calls=[]
         def capture(_):
-            sequence[0] += 1
-            return dict(rgb='cG5n', observation_id=sequence[0], actions=[dict(action_id=1, status='running')])
-        with patch('navgpt.planner.observations._capture', side_effect=capture):
-            async with MotionObservationStream(ctx, sink) as stream:
-                await asyncio.sleep(.06)  # A model request need not finish for camera delivery to continue.
-                self.assertGreaterEqual(sequence[0], 3)
-                self.assertEqual(stream.queue.qsize(), 1)
-                latest = await stream.next_frame()
-                # A capture may be in flight; compare with the latest published
-                # frame rather than a counter already incremented by its thread.
-                self.assertEqual(latest['observation_id'], stream.latest['observation_id'])
+            calls.append(1)
+            return {'actions':[dict(action_id=1,status='running')]}
+        with patch('navgpt.planner.motion_status._capture',side_effect=capture):
+            async with MotionStatusStream(ctx,sink) as stream:
+                await asyncio.sleep(.06)
+                self.assertGreaterEqual(len(calls),3)
+                self.assertTrue(stream.queue.empty())
                 self.assertTrue(stream.active)
 
-    async def test_codex_receives_live_multimodal_input_and_claude_backpressure_is_bounded(self):
-        ctx = SimpleNamespace(mcp_env={'NAVGPT_GO2_OBSERVATION_MIN_INTERVAL_S': '0'}, timeout=10)
-        stream = MotionObservationStream(ctx, MagicMock())
-        sent = []
-        arrived = asyncio.Event()
-        class Turn:
-            async def steer(self, blocks):
-                sent.append(blocks)
-                arrived.set()
-        stream.accept(dict(rgb='cG5n', actions=[dict(action_id=1, status='running')]))
-        delivery = asyncio.create_task(stream.steer(Turn()))
-        try:
-            await asyncio.wait_for(arrived.wait(), 1)
-            self.assertTrue(sent[0][1].url.startswith('data:image/png;base64,'))
-        finally:
-            delivery.cancel()
-            await asyncio.gather(delivery, return_exceptions=True)
-        queued, queries = [], []
+    async def test_claude_receives_text_completion_without_periodic_images(self):
+        ctx=SimpleNamespace(mcp_env={},timeout=10)
+        stream=MotionStatusStream(ctx,MagicMock())
+        stream.accept({'actions':[dict(action_id=1,status='succeeded',result={'status':'succeeded'})]})
+        sent=[]
         class Client:
-            async def query(self, messages):
-                queries.extend([message async for message in messages])
-        delivery = asyncio.create_task(stream.query(Client(), queued))
+            async def query(_,messages):
+                sent.extend([message async for message in messages])
+        queued=[]
+        delivery=asyncio.create_task(stream.query(Client(),queued))
         try:
-            for index in range(3):
-                stream.accept(dict(rgb='cG5n', observation_id=index,
-                                   actions=[dict(action_id=1, status='running')]))
-                await asyncio.sleep(.01)
-            self.assertEqual(len(queries), 1)
-            self.assertEqual(queued, ['live_frame'])
-            self.assertEqual(queries[0]['message']['content'][1]['type'], 'image')
+            for _ in range(30):
+                if sent: break
+                await asyncio.sleep(.001)
+            self.assertEqual(len(sent),1)
+            self.assertEqual(queued,['action_result'])
+            self.assertEqual([part['type'] for part in sent[0]['message']['content']],['text'])
         finally:
             delivery.cancel()
-            await asyncio.gather(delivery, return_exceptions=True)
+            await asyncio.gather(delivery,return_exceptions=True)
 
     async def test_completed_action_feedback_is_not_lost_to_live_delivery(self):
         ctx = SimpleNamespace(mcp_env={}, timeout=10)
         sink = MagicMock()
-        stream = MotionObservationStream(ctx, sink)
+        stream = MotionStatusStream(ctx, sink)
         stream.mark_running([json.dumps(dict(status='running', action_id=3))])
         completed = dict(rgb='cG5n', actions=[dict(action_id=3, status='succeeded', result={'actual_distance_m': .3})])
         stream.accept(completed)

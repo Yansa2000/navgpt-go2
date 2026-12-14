@@ -1,7 +1,11 @@
 """Unitree avoidance velocity commands, shared by DDS and the onboard SSH script."""
+import math
 
-MAX_LATERAL_SPEED_MPS = .15
-MAX_REVERSE_SPEED_MPS = .30
+def bounded_velocity(value, limits):
+    """Clamp a finite velocity to an explicit signed interval containing zero."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError('velocity must be finite')
+    return max(limits[0], min(limits[1], value))
 SWITCH_GET_ATTEMPTS = 3
 
 

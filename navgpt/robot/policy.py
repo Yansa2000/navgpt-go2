@@ -30,8 +30,7 @@ def stop_budget_s(config):
 
 
 def tool_timeout_s(config):
-    execution = max(config['action_timeout_s'], config['frame_timeout_s'],
-                    config.get('vla_call_timeout_s', 0) if config.get('vla_enabled') else 0)
+    execution = max(config['action_timeout_s'], config['frame_timeout_s'])
     budget = execution + 2 * (stop_rpc_timeout_s(config) + config['stop_timeout_s']) + config['frame_timeout_s'] + 10
     return math.ceil(budget / 10) * 10
 

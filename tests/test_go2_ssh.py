@@ -52,11 +52,11 @@ class SSHFeedbackTests(unittest.TestCase):
                             battery_percent=101, battery_receive_monotonic_s=9000.))
             self.assertEqual(sdk.battery_snapshot()['battery_percent'], 0)
 
-    def test_control_status_expires_independently_of_optional_wireless_feedback(self):
+    def test_control_status_expires_without_wireless_feedback_dependency(self):
         sdk, _ = self.sdk()
         sdk.read_only = sdk.check_only = False
         sdk.session.failure = None
-        sdk.cfg.update(require_remote_feedback=False, remote_max_age_s=.5)
+        sdk.cfg.update(max_age_s=.5)
         sdk.control_available = True
         sdk.control_received = 999.7
         with patch('navgpt.robot.ssh.time.monotonic', return_value=1000.):
@@ -66,8 +66,7 @@ class SSHFeedbackTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'SSH onboard control status stale'):
                 sdk.move(.1, 0.)
             sdk.control_received = 999.7
-            sdk.cfg['require_remote_feedback'] = True
-            self.assertIn('required wireless feedback', sdk.control_unavailable_reason())
+            self.assertIsNone(sdk.control_unavailable_reason())
         sdk.session.request.assert_not_called()
 
     def test_watchdog_latches_control_fault_and_preserves_pose_feedback(self):
@@ -87,26 +86,6 @@ class SSHFeedbackTests(unittest.TestCase):
         self.assertIsNone(sdk.snapshot())
         self.assertIsNone(sensors.pose)
 
-    def test_capture_reports_eviction_and_keeps_control_channel_independent(self):
-        sdk, _ = self.sdk()
-        sdk.cfg['turn_diagnostics'] = True
-        sdk.capture_session = SimpleNamespace(ready=True, failure=None)
-        sdk.capture_error = None
-        sdk.capture_lock = threading.Lock()
-        sdk.capture_samples = deque(maxlen=2)
-        sdk.capture_sequence = 0
-        sdk._capture_event(dict(event='capture', kind='state', yaw_speed=.01))
-        cursor = sdk.capture_since(None)['next_cursor']
-        sdk.record_capture(dict(kind='move', vyaw=.3))
-        sdk._capture_event(dict(event='capture', kind='sport_request', api_id=1008))
-        sdk._capture_event(dict(event='capture', kind='state', yaw_speed=.02))
-        batch = sdk.capture_since(cursor)
-        self.assertEqual((batch['next_cursor'], batch['dropped'], batch['ready']), (4, 1, True))
-        self.assertEqual([row['kind'] for row in batch['samples']], ['sport_request', 'state'])
-        self.assertNotIn('event', batch['samples'][0])
-        sdk.capture_session.failure = 'capture disconnected'
-        self.assertEqual(sdk.capture_since(4)['error'], 'capture disconnected')
-        self.assertIsNone(sdk.fault)
 
     def test_onboard_capture_preserves_imu_and_foot_feedback(self):
         imu = SimpleNamespace(rpy=[0., 0., .4], gyroscope=[0., 0., .03], quaternion=[1., 0., 0., 0.])
@@ -318,24 +297,6 @@ class SSHFeedbackTests(unittest.TestCase):
             self.assertEqual([call.args[0][2] for call in run.call_args_list],
                              [camera['control_path'], control_path])
 
-    def test_diagnostic_capture_opens_and_closes_a_separate_ssh_session(self):
-        cfg = config()
-        cfg.update(ssh=dict(host='unitree@robot', python=sys.executable, sdk_setup=['/fake/setup']),
-                   turn_diagnostics=True)
-        control, clock, capture = Mock(), Mock(), Mock()
-        clock.request.return_value = (100., dict(remote_monotonic_s=200., local_received=100.1))
-        with patch('navgpt.robot.ssh.Session', side_effect=[control, clock, capture]) as sessions, \
-                patch('navgpt.robot.ssh.subprocess.run'), patch('navgpt.robot.ssh.subprocess.Popen'), \
-                patch('navgpt.robot.ssh.threading.Thread'):
-            sdk = SSHSDK(cfg, Sensors(cfg))
-            sdk.close()
-        _, command, callback = sessions.call_args.args
-        self.assertIn('/fake/setup', command)
-        self.assertIn('rt/api/sport/request', command)
-        self.assertIn('rt/api/obstacles_avoid/request', command)
-        self.assertEqual(callback, sdk._capture_event)
-        capture.request.assert_not_called()
-        capture.close.assert_called_once()
 
     def test_real_transient_read_only_clock_process_and_shutdown(self):
         options = dict(read_only=True)
@@ -395,7 +356,6 @@ while not select.select([sys.stdin], [], [], 0.02)[0]:
                 self.assertIsNone(sdk.fault)
                 self.assertIsNotNone(sensors.pose)
                 self.assertEqual(sensors.pose.x, 0.)
-                self.assertFalse(sdk.remote_ready())
                 with self.assertRaisesRegex(RuntimeError, 'read-only'):
                     sdk.move(.1, 0.)
             finally:
@@ -508,8 +468,8 @@ class RemoteAvoidanceTests(unittest.TestCase):
         options = dict(read_only=False, check_only=check_only, network_interface='br0',
                        require_remote_feedback=require_remote,
                        deadman_s=.01 if expire_after_move else .5, key_mask=65535, deadzone=.1,
-                       remote_max_age_s=.5, remote_topic='rt/wirelesscontroller',
-                       max_velocity_mps=.15, max_yaw_rps=.3, rpc_timeout_s=1.)
+                       max_age_s=.5, remote_topic='rt/wirelesscontroller',
+                       velocity_limits=dict(forward_mps=[-.15,.15],lateral_mps=[-.15,.15],yaw_rps=[-.3,.3]), rpc_timeout_s=1.)
         chunks = [json.dumps(dict(id=index+1, **operation)).encode()+b'\n'
                   for index, operation in enumerate(operations)] + [b'']
 
@@ -588,24 +548,13 @@ class RemoteAvoidanceTests(unittest.TestCase):
         self.assertEqual(calls, [('switch', True), ('api', True), ('Move', .1, 0., 0.),
                                  ('Move', 0., 0., 0.), ('api', False)])
 
-    def test_remote_reverse_is_signed_and_refuses_turning(self):
+    def test_remote_allows_combined_velocities_within_signed_limits(self):
         calls, messages = self.execute([dict(op='move', vx=-.1, yaw=0.), dict(op='move', vx=-.1, yaw=.1)])
-        self.assertEqual(calls, [('switch', True), ('api', True), ('Move', -.1, 0., 0.),
+        self.assertEqual(calls, [('switch', True), ('api', True), ('Move', -.1, 0., 0.), ('Move', -.1, 0., .1),
                                  ('Move', 0., 0., 0.), ('api', False)])
-        self.assertEqual([m['code'] for m in messages if m['event'] == 'reply'], [0, -1])
+        self.assertEqual([m['code'] for m in messages if m['event'] == 'reply'], [0, 0])
 
-    def test_lateral_avoidance_command_is_sent_and_takeover_stops_it(self):
-        command = dict(op='move', vx=0., yaw=0., vy=-.12)
-        calls, messages = self.execute([command, command], takeover_after_move=True)
-        self.assertEqual(calls, [('switch', True), ('api', True), ('Move', 0., -.12, 0.),
-                                 ('Move', 0., 0., 0.), ('api', False)])
-        self.assertEqual([m['code'] for m in messages if m['event'] == 'reply'], [0, -1])
 
-    def test_required_remote_rejects_missing_feedback(self):
-        calls, messages = self.execute([dict(op='move', vx=.1, yaw=0.)],
-                                      require_remote=True, remote_sample=False)
-        self.assertEqual(calls, [('switch', True)])
-        self.assertTrue(any(m.get('code') == -1 for m in messages))
 
     def test_failed_stop_retries_during_cleanup(self):
         calls, messages = self.execute([dict(op='move', vx=.1, yaw=0.), dict(op='stop')], first_stop_code=7)
@@ -619,32 +568,8 @@ class RemoteAvoidanceTests(unittest.TestCase):
                                  ('Move', 0., 0., 0.), ('api', False)])
         self.assertTrue(any(m['event'] == 'fault' for m in messages))
 
-    def test_manual_takeover_stops_with_optional_remote(self):
-        calls, messages = self.execute([dict(op='move', vx=.1, yaw=0.)], takeover_after_move=True)
-        self.assertEqual(calls, [('switch', True), ('api', True), ('Move', .1, 0., 0.),
-                                 ('Move', 0., 0., 0.), ('api', False)])
-        self.assertTrue(any(m.get('takeover') for m in messages))
 
-    def test_handback_requires_neutral_input_and_reuses_ssh_session(self):
-        operations = [dict(op='move', vx=.1, yaw=0.), dict(op='stop'), dict(op='rearm'),
-                      dict(op='rearm', remote_neutral=True), dict(op='move', vx=.1, yaw=0.)]
-        calls, messages = self.execute(operations, takeover_after_move=True)
-        self.assertEqual([m['code'] for m in messages if m['event'] == 'reply'], [0, 0, -1, 0, 0])
-        self.assertEqual(sum(m['event'] == 'rearmed' for m in messages), 1)
-        self.assertEqual(calls.count(('Move', .1, 0., 0.)), 2)
 
-    def test_handback_after_optional_remote_goes_silent_at_neutral(self):
-        operations = [dict(op='move', vx=.1, yaw=0.), dict(op='stop'),
-                      dict(op='rearm', remote_stale=True),
-                      dict(op='rearm', remote_neutral=True, remote_stale=True)]
-        for required in (False, True):
-            with self.subTest(require_remote=required):
-                _, messages = self.execute(operations, takeover_after_move=True, require_remote=required)
-                replies = {m['id']: m for m in messages if m['event'] == 'reply'}
-                self.assertIn('last wireless input was active', replies[3]['error'])
-                self.assertEqual(replies[4]['code'], -1 if required else 0)
-                if required:
-                    self.assertIn('required wireless feedback is stale', replies[4]['error'])
 
     def test_switch_failure_rejects_velocity(self):
         calls, messages = self.execute([dict(op='move', vx=.1, yaw=0.)], switch_code=7)
@@ -658,10 +583,6 @@ class RemoteAvoidanceTests(unittest.TestCase):
         self.assertEqual(calls, [('switch', True), ('api', True), ('Move', 0., 0., 0.), ('api', False)])
         self.assertIn(8, [m['code'] for m in messages if m['event'] == 'reply'])
 
-    def test_takeover_during_acquisition_prevents_nonzero_velocity(self):
-        calls, messages = self.execute([dict(op='move', vx=.1, yaw=0.)], takeover_during_acquire=True)
-        self.assertEqual(calls, [('switch', True), ('api', True), ('Move', 0., 0., 0.), ('api', False)])
-        self.assertTrue(any(m.get('takeover') for m in messages))
 
 
 if __name__ == '__main__':

@@ -98,8 +98,8 @@ class WatchdogTests(unittest.IsolatedAsyncioTestCase):
             pass
 
     def test_delivered_results_remain_available_for_recovery_with_bounded_history(self):
-        from navgpt.planner.observations import MotionObservationStream
-        stream = MotionObservationStream(None, Sink())
+        from navgpt.planner.motion_status import MotionStatusStream
+        stream = MotionStatusStream(None, Sink())
         for identity in range(10):
             frame = dict(rgb='cG5n', actions=[{'action_id': identity, 'status': 'succeeded'}])
             stream.accept(frame)
@@ -181,23 +181,25 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as folder:
             ctx = EpisodeContext('system', '原始目标', 'test', None, None, {}, None, [],
                                  {'NAVGPT_CONDITION': 'go2', 'NAVGPT_GO2_ASYNC_ACTIONS': '1',
-                                  'NAVGPT_GO2_OBSERVATION_HZ': '100'}, Path(folder), .1)
+                                  'NAVGPT_GO2_STATUS_POLL_INTERVAL_S': '.01'}, Path(folder), .1)
             runtime = CodexPlannerRuntime()
             runtime.cfg = cfg
             with patch('openai_codex.AsyncCodex', Client), \
                  patch('navgpt.planner.runtimes.codex.runtime_config', return_value={'features': {}}), \
-                 patch('navgpt.planner.observations._capture', return_value=frame), \
-                 patch('navgpt.planner.observations.confirm_wait_stop', side_effect=stop) as stopper:
+                 patch('navgpt.planner.motion_status._capture', return_value=frame), \
+                 patch('navgpt.planner.motion_status._observation', return_value=frame), \
+                 patch('navgpt.planner.motion_status.confirm_wait_stop', side_effect=stop) as stopper:
                 result = await asyncio.wait_for(runtime.run(ctx, sink), 2)
                 return result, prompts, starts, sink, stopper.await_count
 
-    async def test_recovers_on_same_thread_with_latest_image_and_no_tool_replay(self):
+    async def test_recovers_on_same_thread_with_event_image_without_tool_replay(self):
         result, prompts, starts, sink, stops = await self.exercise()
         self.assertIsNone(result.error)
         self.assertEqual(len(starts), 1)
         self.assertEqual(len(prompts), 2)
         self.assertIn('不得重放', prompts[1][0].text)
-        self.assertTrue(prompts[1][1].url.startswith('data:image/png;base64,'))
+        self.assertEqual(len(prompts[1]),2)
+        self.assertNotIn('base64',prompts[1][0].text)
         self.assertEqual(stops, 1)
         self.assertFalse(any(k == 'tool_use' for k, _ in sink.events))
 

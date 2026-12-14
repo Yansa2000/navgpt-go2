@@ -15,20 +15,6 @@ def atomic_write(path, data):
     temporary.replace(path)
 
 
-class TurnCapture:
-    def __init__(self):
-        self.cursor = 0
-        self.status = None
-
-    def record(self, root, batch):
-        status = (batch.get('ready'), batch['error'])
-        if batch['samples'] or batch['dropped'] or status != self.status:
-            with (root / 'turn_capture.jsonl').open('a', encoding='utf-8') as log:
-                log.write(json.dumps(batch, ensure_ascii=False) + '\n')
-        self.cursor = batch['next_cursor']
-        self.status = status
-
-
 def archive_keyframes(cfg, root, task_id, places):
     for place in places:
         if place.get('kind') not in ('start', 'turn') and not place.get('name'):
@@ -73,12 +59,10 @@ def archive_map(cfg, root, state):
     atomic_write(path, json.dumps(snapshot).encode())
 
 
-async def record_once(cfg, root, task_id, capture=None):
+async def record_once(cfg, root, task_id):
     try:
         started = time.monotonic()
         params = {'task_id': task_id, 'image': '1' if cfg.live else '0'}
-        if capture is not None:
-            params['turn_cursor'] = capture.cursor
         reply = await asyncio.to_thread(
             requests.get, cfg.env_url.rstrip('/') + '/monitor',
             params=params,
@@ -87,9 +71,6 @@ async def record_once(cfg, root, task_id, capture=None):
         state = reply.json()
         if state.get('task_id') != task_id:
             raise ValueError('observation belongs to another task')
-        batch = state.pop('turn_capture', None)
-        if capture is not None and batch is not None:
-            capture.record(root, batch)
         # Ages are durations, so this also works when robot/driver clocks differ.
         for key in ('frame_age_s', 'pose_age_s', 'place_map_age_s', 'battery_age_s'):
             if state.get(key) is not None:
@@ -102,18 +83,6 @@ async def record_once(cfg, root, task_id, capture=None):
         atomic_write(root / 'monitor.json', json.dumps(state).encode())
         await asyncio.to_thread(archive_keyframes, cfg, root, task_id, state.get('places', []))
         await asyncio.to_thread(archive_map, cfg, root, state)
-        last_move = state.get('last_move') or {}
-        if ('turn_diagnostics_status' in state and
-                ('turn_diagnostics' in last_move or state.get('sensor_error') or
-                 state['turn_diagnostics_status'].get('sdk_error') or
-                 state['turn_diagnostics_status'].get('control_fault'))):
-            sample = {key: state[key] for key in (
-                'recorded_at', 'observed_at', 'pose', 'pose_age_s', 'last_move',
-                'motion_active', 'cancelled', 'locked', 'ended', 'sensor_error',
-                'stop', 'turn_diagnostics_status',
-            ) if key in state}
-            with (root / 'turn_diagnostics.jsonl').open('a', encoding='utf-8') as log:
-                log.write(json.dumps(sample, ensure_ascii=False) + '\n')
     except Exception as exc:
         # Observing must never interrupt the task or keep its heartbeat alive.
         try:
@@ -128,7 +97,7 @@ async def record_once(cfg, root, task_id, capture=None):
             pass
 
 
-async def record(cfg, root, task_id, capture=None):
+async def record(cfg, root, task_id):
     while True:
-        await record_once(cfg, root, task_id, capture)
+        await record_once(cfg, root, task_id)
         await asyncio.sleep(1)

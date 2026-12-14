@@ -206,8 +206,8 @@ class ClaudePlannerRuntime:
     # ── the session ──
 
     async def run(self, ctx: EpisodeContext, sink: EventSink) -> SessionOutcome:
-        from ..observations import MotionObservationStream
-        async with MotionObservationStream(ctx, sink):
+        from ..motion_status import MotionStatusStream
+        async with MotionStatusStream(ctx, sink):
             return await self._run(ctx, sink)
 
     async def _run(self, ctx: EpisodeContext, sink: EventSink) -> SessionOutcome:
@@ -267,12 +267,12 @@ class ClaudePlannerRuntime:
                     )
 
                 from ..conversation import forward_queries
-                from ..observations import claude_prompt
+                from ..motion_status import claude_prompt
                 async def prepare_input(text):
                     return await claude_prompt(ctx, text, sink)
                 await client.query(await prepare_input(ctx.first_prompt))
                 queued = []
-                stream = getattr(ctx, "observation_stream", None)
+                stream = getattr(ctx, "motion_status_stream", None)
                 while True:
                     sink.emit("planner_response_start", {})
                     delivery = asyncio.create_task(forward_queries(client, ctx.user_messages, queued, prepare_input)) if ctx.user_messages else None
@@ -333,15 +333,12 @@ class ClaudePlannerRuntime:
                             and (ctx.max_turns is None or sink.planner_turns.count < ctx.max_turns)):
                         queued.pop()
                         continue
-                    if (stream and stream.task and (stream.active or stream.pending_results or stream.waiting_for_frame)
+                    if (stream and stream.task and (stream.active or stream.pending_results)
                             and not (sink.last_step_result or {}).get('ended')
                             and (ctx.max_turns is None or sink.planner_turns.count < ctx.max_turns)):
                         message = None
-                        if stream.waiting_for_frame:
-                            message = await stream.wait_for_recovery_or_message()
-                        else:
-                            await stream.next_frame()
-                        await client.query(await prepare_input(message['text'] if message else '依据最新画面和异步动作反馈继续任务。'))
+                        await stream.next_delivery()
+                        await client.query(await prepare_input('依据动作完成反馈继续任务；需要当前画面时调用 observe_forward。'))
                         if message:
                             ctx.user_messages.acknowledge(message)
                         queued.clear()
@@ -354,7 +351,7 @@ class ClaudePlannerRuntime:
                     if queued:
                         queued.pop()
                         continue
-                    from ..observations import confirm_wait_stop
+                    from ..motion_status import confirm_wait_stop
                     await confirm_wait_stop(ctx, sink)
                     message = await ctx.user_messages.receive(waiting=True)
                     await client.query(await prepare_input(message['text']))

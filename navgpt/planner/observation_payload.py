@@ -22,6 +22,7 @@ def action_summary(action):
     if isinstance(action.get('result'), dict):
         result = action['result']
         fields = ('status', 'reason', 'ended', 'success', 'arrived', 'went_to_place',
+                  'requested_motion', 'target_motion',
                   'actual_distance_m', 'actual_turn_deg', 'position_error_m',
                   'arrival_tolerance_m', 'route_m', 'retraced_m', 'stop_confirmed',
                   'stop_command_sent', 'stop_reason', 'stalled', 'no_progress_count',
@@ -41,7 +42,7 @@ def observation_summary(observation, actions=None):
     fields = ('observation_id', 'historical', 'node_id', 'node_kind', 'name', 'caption', 'status', 'reason',
               'sampled_monotonic', 'pose_pairing', 'pose_pair_max_error_s', 'clock_error_s',
               'pose_context_fresh', 'capabilities', 'motion_active', 'ended', 'cancelled', 'observation_error',
-              'observation_available', 'frame_source_age_s', 'frame_receive_age_s', 'rgbd_last_rejection',
+              'observation_available', 'frame_source_age_s', 'frame_receive_age_s', 'rgb_last_rejection',
               'stop', 'sensor_error', 'place_error', 'navigation_valid', 'takeover_reason',
               'start_distance_m', 'start_arrival_tolerance_m', 'at_start')
     out = {key: observation[key] for key in fields if key in observation}

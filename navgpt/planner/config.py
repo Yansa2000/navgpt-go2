@@ -42,9 +42,8 @@ class RunConfig:
     robot_config_digest: str = ""
     go2_tool_timeout_s: float = 660
     go2_stop_timeout_s: float = 25
-    go2_observation_hz: float = 1.0
+    go2_status_poll_interval_s: float = 1.0
     go2_observation_window_frames: int = 16
-    go2_observation_min_interval_s: float = 3.0
     go2_planner_history_images: int = 4
     go2_vla_enabled: bool = False
     go2_vla_options: dict = field(default_factory=dict)

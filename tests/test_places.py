@@ -21,7 +21,7 @@ class Pose:
 
 def config():
     cfg=yaml.safe_load((Path(__file__).resolve().parents[1]/'configs/experiments/go2.example.yaml').read_text())['robot']
-    cfg.update(place_spacing_m=.19,place_snap_frac=.2,max_age_s=1.,odometry_max_speed_mps=10.)
+    cfg.update(place_snap_radius_m=.19,max_age_s=1.)
     return cfg
 
 
@@ -116,12 +116,12 @@ class PlacesTests(unittest.TestCase):
         prefix=[(n['id'],n['position']) for n in graph['nodes']]
         landmark=p.annotate(p.path[-1],'Doorway')
         self.assertEqual(landmark['recorded_place'],2)
-        p.append(Pose(10,10.25,0,p.path[-1].received+.1))
+        p.append(Pose(10,10.15,0,p.path[-1].received+.1))
         self.assertEqual(p.annotate(p.path[-1],'Same doorway')['recorded_place'],2)
         self.assertEqual([(n['id'],n['position']) for n in p.graph(p.path)['nodes'][:2]],prefix)
         plan=p.plan(0)
         self.assertIn([10,0],plan['points'])
-        self.assertAlmostEqual(plan['route_m'],20.25)
+        self.assertAlmostEqual(plan['route_m'],20.15)
         for a,b in zip(plan['points'],plan['points'][1:]):
             self.assertLessEqual(math.dist(a,b),.251)
 
@@ -134,27 +134,26 @@ class PlacesTests(unittest.TestCase):
         self.assertEqual(len(p.listing()['places']),71)
         self.assertEqual(p.associate(dict(x=100,y=0,frame_id='odom'),99),None)
 
-    def test_positive_node_cap_refuses_semantic_creation_without_overwriting(self):
+    def test_semantic_creation_has_no_node_cap(self):
         p=self.make([(0,0),(1,0)])
-        p.cfg['place_max_nodes']=1
-        with self.assertRaisesRegex(ValueError,'node limit'):
-            p.annotate(p.path[-1],'Door')
-        self.assertEqual(p.labels,{})
-        self.assertEqual(p.semantic_indices,[])
+        self.assertEqual(p.annotate(p.path[-1], 'Door')['recorded_place'], 1)
+        self.assertEqual(len(p.semantic_indices), 1)
 
-    def test_frame_gap_and_same_frame_invalidity_are_sticky(self):
-        for sample in (Pose(.5,0,0,.3,'new'),Pose(.5,0,0,5.),Pose(50.,0,0,.3)):
-            p=self.make([(0,0),(.2,0)])
-            p.append(sample)
-            with self.assertRaises(RuntimeError): p.plan(0)
-            self.assertTrue(p.listing()['places'])
-            self.assertFalse(p.listing()['navigation_valid'])
+    def test_frame_identity_and_gaps_are_preserved_without_pose_jump_checks(self):
         p=self.make([(0,0),(.2,0)])
-        p.invalidate('manual takeover')
-        p.append(Pose(.4,0,0,.2))
-        self.assertEqual(len(p.path),2)
-        self.assertIsNone(p.associate({'x':.2,'y':0,'frame_id':'odom'},7))
-        self.assertEqual(p.frames,{})
+        p.append(Pose(.5,0,0,.3,'new'))
+        with self.assertRaises(RuntimeError): p.plan(0)
+        p=self.make([(0,0),(.2,0)])
+        p.append(Pose(.5,0,0,5.))
+        with self.assertRaisesRegex(ValueError, 'odometry gap'): p.plan(0)
+        self.assertTrue(p.listing()['navigation_valid'])
+        p=self.make([(0,0),(.2,0)])
+        p.append(Pose(50.,0,0,.3))
+        self.assertIsNone(p.error)  # No physical speed or displacement rejection.
+        self.assertEqual(p.path[-1].x, 50.)
+        p.invalidate('manual invalidation')
+        p.append(Pose(51.,0,0,.4))
+        self.assertEqual(p.path[-1].x, 50.)
         with self.assertRaises(RuntimeError): p.plan(0)
 
     def test_keyframes_reference_executed_samples_and_replace_previous_call(self):

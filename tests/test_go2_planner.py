@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class Go2PlannerTests(unittest.TestCase):
     def setUp(self):
-        gate = patch.object(task, 'require_rgbd')
+        gate = patch.object(task, 'require_rgb')
         gate.start()
         self.addCleanup(gate.stop)
 
@@ -34,8 +34,8 @@ class Go2PlannerTests(unittest.TestCase):
                 go2 = go2_briefing(instruction, vla_enabled=use_vla)
                 self.assertTrue(go2.startswith('You are controlling a physical Go2 quadruped indoors or on campus grounds.'))
                 self.assertEqual(set(re.findall(r'`([a-z_]+)(?:\([^\n]*?\))?`', go2)), set(tool_names(use_vla)))
-                self.assertNotIn('observe_forward', go2)
-                self.assertIn('arrive automatically at startup', go2)
+                self.assertIn('`observe_forward()`', go2)
+                self.assertIn('Images are not pushed on a timer', go2)
                 self.assertIn('only when available views leave the next route unclear', go2)
                 self.assertNotIn('rotation clearance', go2)
                 self.assertIn('`navigate_relative(turn_deg, distance_m, lateral_m=0)`', go2)
@@ -68,7 +68,7 @@ class Go2PlannerTests(unittest.TestCase):
         cfg = self.cfg()
         self.assertEqual(cfg.context_budget_tokens, 24000)
         self.assertEqual(cfg.codex_auto_compact_tokens, 96000)
-        self.assertEqual(cfg.go2_observation_min_interval_s, 3.0)
+        self.assertEqual(cfg.go2_status_poll_interval_s, 1.0)
         self.assertEqual(cfg.go2_planner_history_images, 4)
         self.assertEqual(cfg.platform, 'go2')
         self.assertEqual(cfg.verb_prefix, 'go2')
@@ -87,7 +87,7 @@ class Go2PlannerTests(unittest.TestCase):
         self.assertNotIn('describe_tool', tools)
         self.assertTrue({'annotate_node','navigate_to_node'} <= set(tools))
 
-    def test_disable_vla_preserves_seven_tool_mode_without_model_dependency(self):
+    def test_disable_vla_preserves_explicit_observation_without_model_dependency(self):
         settings = load(ROOT / 'configs/experiments/go2.example.yaml')
         settings.data['robot']['vla_enabled'] = False
         settings.data['planner']['tools'] = list(GO2_TOOLS)
@@ -113,7 +113,7 @@ class Go2PlannerTests(unittest.TestCase):
             settings.run_config()
 
     def test_preflight_reads_capabilities_without_motion_or_dataset_calls(self):
-        health = dict(name='go2', platform='go2', rgbd_ready=True, sdk_ready=True, remote_ready=True,
+        health = dict(name='go2', platform='go2', rgb_ready=True, sdk_ready=True, control_ready=True,
                       odometry_ready=False, tools=list(tool_names(True)), config_digest=self.cfg().robot_config_digest,
                       vla_enabled=True, vla_url=self.cfg().vla_url)
         with patch.object(task.requests, 'get') as get, patch.object(task.requests, 'post') as post, \
@@ -130,14 +130,14 @@ class Go2PlannerTests(unittest.TestCase):
 
     def test_preflight_rejects_missing_remote_and_unaccepted_model(self):
         cfg = self.cfg()
-        health = dict(name='go2',platform='go2',rgbd_ready=True,sdk_ready=True,remote_ready=True,
+        health = dict(name='go2',platform='go2',rgb_ready=True,sdk_ready=True,control_ready=True,
                       tools=list(tool_names(True)),config_digest=cfg.robot_config_digest,
                       vla_enabled=True,vla_url=cfg.vla_url)
         with patch.object(task.requests,'get') as get, \
                 patch('navgpt.planner.runner._probe_mcp_tools',return_value=list(tool_names(True))), \
                 patch('navgpt.planner.runtimes.codex.probe_model',return_value={'model':'fake'}):
-            get.return_value.json.return_value = dict(health,remote_ready=False)
-            with self.assertRaisesRegex(PreflightError,'remote_ready'):
+            get.return_value.json.return_value = dict(health,control_ready=False)
+            with self.assertRaisesRegex(PreflightError,'control_ready'):
                 task.preflight(cfg)
             info = accepted_info(cfg.go2_vla_options['model_path'])
             info['acceptance'] = None
@@ -147,8 +147,8 @@ class Go2PlannerTests(unittest.TestCase):
 
     def test_preflight_accepts_optional_remote_with_ready_control_backend(self):
         cfg = self.cfg()
-        health = dict(name='go2', platform='go2', rgbd_ready=True, sdk_ready=True,
-                      remote_ready=False, require_remote_feedback=False, control_ready=True,
+        health = dict(name='go2', platform='go2', rgb_ready=True, sdk_ready=True,
+                      control_ready=True,
                       odometry_ready=True, tools=list(tool_names(True)),
                       config_digest=cfg.robot_config_digest, vla_enabled=True, vla_url=cfg.vla_url)
         with patch.object(task.requests, 'get') as get, \
@@ -157,10 +157,10 @@ class Go2PlannerTests(unittest.TestCase):
             get.return_value.json.side_effect = [health, accepted_info(cfg.go2_vla_options['model_path'])]
             self.assertEqual(task.preflight(cfg)['env']['control_ready'], True)
 
-    def test_preflight_reports_control_failure_with_healthy_rgbd_and_sdk(self):
+    def test_preflight_reports_control_failure_with_healthy_rgb_and_sdk(self):
         cfg = self.cfg()
-        health = dict(name='go2', platform='go2', rgbd_ready=True, sdk_ready=True,
-                      control_ready=False, require_remote_feedback=False, sensor_error=None,
+        health = dict(name='go2', platform='go2', rgb_ready=True, sdk_ready=True,
+                      control_ready=False, sensor_error=None,
                       config_digest=cfg.robot_config_digest,
                       control_error='SSH onboard control status stale or invalid: age=0.625s, limit=0.5s')
         with patch.object(task.requests, 'get') as get, patch.object(task.requests, 'post') as post:
@@ -169,42 +169,42 @@ class Go2PlannerTests(unittest.TestCase):
                 task.preflight(cfg)
             post.assert_not_called()
 
-    def test_preflight_waits_for_rgbd_without_claiming_a_task(self):
+    def test_preflight_waits_for_rgb_without_claiming_a_task(self):
         cfg = self.cfg()
         health = dict(name='go2', platform='go2', config_digest=cfg.robot_config_digest,
-                      rgbd_ready=True, sdk_ready=True, control_ready=True, odometry_ready=True,
+                      rgb_ready=True, sdk_ready=True, control_ready=True, odometry_ready=True,
                       tools=list(tool_names(True)), vla_enabled=True, vla_url=cfg.vla_url)
-        for status in (dict(rgbd_retryable=True, sensor_error='RGB-D awaiting first valid frame'),
-                       dict(sensor_error='RGB-D unavailable or stale')):
+        for status in (dict(rgb_retryable=True, sensor_error='RGB awaiting first valid frame'),
+                       dict(sensor_error='RGB unavailable or stale')):
             with self.subTest(status=status), patch.object(task.requests, 'get') as get, \
                     patch.object(task.requests, 'post') as post, patch.object(task.time, 'sleep') as sleep, \
                     patch('navgpt.planner.runner._probe_mcp_tools', return_value=list(tool_names(True))), \
                     patch('navgpt.planner.runtimes.codex.probe_model', return_value={'model': 'fake'}):
                 get.return_value.json.side_effect = [
-                    dict(health, rgbd_ready=False, **status), health,
+                    dict(health, rgb_ready=False, **status), health,
                     accepted_info(cfg.go2_vla_options['model_path']),
                 ]
-                self.assertTrue(task.preflight(cfg)['env']['rgbd_ready'])
+                self.assertTrue(task.preflight(cfg)['env']['rgb_ready'])
                 sleep.assert_called_once_with(.2)
                 post.assert_not_called()
 
-    def test_preflight_reports_rgbd_rejection_at_deadline_and_fails_fast_on_clock_fault(self):
+    def test_preflight_reports_rgb_rejection_at_deadline_and_fails_fast_on_clock_fault(self):
         cfg = self.cfg()
         health = dict(name='go2', platform='go2', config_digest=cfg.robot_config_digest,
-                      rgbd_ready=False, rgbd_retryable=True, sensor_error='RGB-D awaiting first valid frame',
-                      rgbd_wait_timeout_s=30.,
-                      rgbd_last_rejection='discarded SSH RGB-D frame 42: color age 3.500s')
+                      rgb_ready=False, rgb_retryable=True, sensor_error='RGB awaiting first valid frame',
+                      rgb_wait_timeout_s=30.,
+                      rgb_last_rejection='discarded SSH RGB frame 42: color age 3.500s')
         with patch.object(task.requests, 'get') as get, patch.object(task.time, 'sleep') as sleep, \
                 patch.object(task.time, 'monotonic', side_effect=[10., 10.2, 20., 20.2, 39.9]):
             get.return_value.json.return_value = health
-            with self.assertRaisesRegex(PreflightError, 'discarded SSH RGB-D frame 42'):
+            with self.assertRaisesRegex(PreflightError, 'discarded SSH RGB frame 42'):
                 task.preflight(cfg)
             self.assertEqual(get.call_count, 3)
             self.assertEqual(sleep.call_count, 2)
         clock_fault = 'SSH clock synchronization failed'
         with patch.object(task.requests, 'get') as get, patch.object(task.time, 'sleep') as sleep:
             get.return_value.json.return_value = dict(health, sdk_error=clock_fault,
-                                                      sensor_error=clock_fault, rgbd_last_rejection=None)
+                                                      sensor_error=clock_fault, rgb_last_rejection=None)
             with self.assertRaisesRegex(PreflightError, clock_fault):
                 task.preflight(cfg)
             get.assert_called_once()
@@ -213,7 +213,7 @@ class Go2PlannerTests(unittest.TestCase):
     def test_startup_preflight_allows_only_unclaimed_manual_takeover(self):
         cfg = self.cfg()
         reason = 'manual takeover: wireless controller input'
-        health = dict(name='go2', platform='go2', rgbd_ready=True, sdk_ready=True,
+        health = dict(name='go2', platform='go2', rgb_ready=True, sdk_ready=True,
                       control_ready=False, control_error=reason, takeover_reason=reason,
                       locked=True, cancelled=True, tools=list(tool_names(True)),
                       config_digest=cfg.robot_config_digest, vla_enabled=True, vla_url=cfg.vla_url)
@@ -224,135 +224,62 @@ class Go2PlannerTests(unittest.TestCase):
             self.assertEqual(task.preflight(cfg, allow_takeover=True)['env'], health)
             for change in ({}, {'task_claimed': True}, {'ended': True},
                            {'sdk_error': 'clock fault'}, {'control_error': 'control stale'},
-                           {'rgbd_ready': False, 'sensor_error': 'camera fault'}, {'sdk_ready': False}):
+                           {'rgb_ready': False, 'sensor_error': 'camera fault'}, {'sdk_ready': False}):
                 get.return_value.json.side_effect = None
                 get.return_value.json.return_value = dict(health, **change)
                 with self.subTest(change=change), self.assertRaises(PreflightError):
                     task.preflight(cfg, allow_takeover=bool(change))
 
-    def test_startup_takeover_waits_for_handback_before_starting_planner(self):
-        from navgpt.planner.go2view import submit_instruction
+    def test_startup_takeover_finishes_without_starting_planner(self):
         cfg = self.cfg()
-        cfg.go2_wait_for_instruction = True
         adapter = MagicMock()
         adapter.describe.return_value = {}
-        adapter.run = AsyncMock(return_value=SimpleNamespace(error=None))
+        adapter.run = AsyncMock()
         calls = []
-        reason = 'manual takeover: wireless controller input'
-
         def call(cfg, fn, inputs=None):
-            calls.append((fn, inputs))
+            calls.append(fn)
             if fn == 'begin_task':
-                return dict(accepted=True, takeover_reason=reason)
-            if fn == 'resume_task' and sum(f == fn for f, _ in calls) == 1:
-                response = SimpleNamespace(status_code=503, json=lambda: {'error': 'remote is active'})
-                raise task.requests.HTTPError(response=response)
-            return dict(stop_confirmed=True)
-
-        async def exercise(root, finish):
-            pending = asyncio.create_task(task.run(adapter, cfg))
-
-            async def wait_round(number):
-                for _ in range(200):
-                    path = next(root.rglob('task.json'), None)
-                    if path:
-                        meta = json.loads(path.read_text())
-                        if meta.get('awaiting_instruction') and meta.get('instruction_round', 0) == number:
-                            return path, meta
-                    await asyncio.sleep(.01)
-                self.fail('startup did not accept instruction')
-
-            path, _ = await wait_round(0)
-            submit_instruction(path.parent, '去门口')
-            path, meta = await wait_round(1)
-            self.assertFalse(pending.done())
-            adapter.run.assert_not_called()
-            self.assertEqual(meta['resume_error'], 'remote is active')
-            self.assertFalse((path.parent / 'result.json').exists())
-            submit_instruction(path.parent, None if finish else '去窗边', round_number=1, finish=finish)
-            return await asyncio.wait_for(pending, 3)
-
-        for finish in (False, True):
-            with self.subTest(finish=finish), tempfile.TemporaryDirectory() as directory:
-                cfg.output_root = directory
-                calls.clear()
-                adapter.reset_mock()
-                with patch.object(task, 'preflight', return_value={}), \
-                        patch.object(task, 'call', side_effect=call), \
-                        patch('navgpt.robot.monitor.record_once', new_callable=AsyncMock):
-                    result = asyncio.run(exercise(Path(directory), finish))
-                if finish:
-                    adapter.run.assert_not_called()
-                    self.assertEqual(result['status'], 'cancelled')
-                else:
-                    self.assertIn('去窗边', adapter.run.call_args.args[0].briefing)
-                    owner = adapter.run.call_args.args[0].mcp_env['NAVGPT_ROBOT_TASK_ID']
-                    self.assertNotEqual(owner, calls[0][1]['task_id'])
-                    self.assertEqual(result['instruction'], '去窗边')
-
-    def test_manual_takeover_keeps_window_open_until_new_instruction(self):
-        from navgpt.planner.go2view import submit_instruction
-
-        contexts = []
-
-        class Adapter:
-            def prepare(self,cfg): pass
-            def describe(self,ctx): return {}
-            async def run(self,ctx,sink):
-                contexts.append(ctx)
-                if len(contexts) == 1:
-                    await asyncio.Event().wait()
-                return SimpleNamespace(error=None)
-
-        calls = []
-        def call(cfg,fn,inputs=None):
-            calls.append((fn, inputs))
-            if fn == 'heartbeat' and not any(name == 'resume_task' for name, _ in calls):
-                return dict(cancelled=True, takeover_reason='manual takeover: test')
-            if fn == 'resume_task' and sum(name == 'resume_task' for name, _ in calls) == 1:
-                response = SimpleNamespace(status_code=503, json=lambda: {'error': 'remote is active'})
-                raise task.requests.HTTPError(response=response)
-            return dict(stop_confirmed=True)
-
-        async def exercise(cfg):
-            pending = asyncio.create_task(task.run(Adapter(), cfg))
-            for _ in range(100):
-                meta = next(Path(cfg.output_root).rglob('task.json'), None)
-                if meta and json.loads(meta.read_text()).get('takeover_reason'):
-                    break
-                await asyncio.sleep(.01)
-            else:
-                self.fail('the task did not enter manual takeover')
-            self.assertFalse(pending.done())
-            self.assertFalse((meta.parent / 'result.json').exists())
-            self.assertIn('terminate_episode', [fn for fn, _ in calls])
-            with self.assertRaises(FileExistsError):
-                submit_instruction(meta.parent, '旧页面提交')
-            submit_instruction(meta.parent, '从当前位置前进', round_number=1)
-            for _ in range(100):
-                state = json.loads(meta.read_text())
-                if state['instruction_round'] == 2:
-                    break
-                await asyncio.sleep(.01)
-            else:
-                self.fail('the rejected handback did not allow a retry')
-            self.assertEqual(state['resume_error'], 'remote is active')
-            self.assertFalse(pending.done())
-            submit_instruction(meta.parent, state['resume_instruction'], round_number=2)
-            return await asyncio.wait_for(pending, timeout=3)
-
-        cfg = self.cfg()
+                return dict(accepted=True, takeover_reason='manual takeover: test')
+            return dict(takeover_finished=True, takeover_started_at=1., takeover_finished_at=2.)
         with tempfile.TemporaryDirectory() as directory:
             cfg.output_root = directory
-            with patch.object(task,'preflight',return_value={}),patch.object(task,'call',side_effect=call), \
-                 patch('navgpt.robot.monitor.record_once',new_callable=AsyncMock):
-                result = asyncio.run(exercise(cfg))
-            self.assertEqual(len(list(Path(directory).rglob('task.json'))), 1)
-            self.assertIn('manual takeover', result['takeovers'][0]['reason'])
-            self.assertTrue(result['stop']['stop_confirmed'])
-            self.assertIn('从当前位置前进', contexts[1].briefing)
-            self.assertNotEqual(contexts[0].mcp_env['NAVGPT_ROBOT_TASK_ID'],
-                                contexts[1].mcp_env['NAVGPT_ROBOT_TASK_ID'])
+            with patch.object(task, 'preflight', return_value={}), patch.object(task, 'call', side_effect=call):
+                result = asyncio.run(task.run(adapter, cfg))
+            self.assertEqual(result['status'], 'cancelled')
+            self.assertEqual(result['takeover_finished_at'], 2.)
+            adapter.run.assert_not_called()
+            self.assertNotIn('resume_task', calls)
+
+    def test_manual_takeover_ends_task_after_controls_are_released(self):
+        cfg = self.cfg()
+        cfg.go2_status_poll_interval_s = .01
+        contexts, calls = [], []
+        class Adapter:
+            def prepare(self, cfg): pass
+            def describe(self, ctx): return {}
+            async def run(self, ctx, sink):
+                contexts.append(ctx)
+                await asyncio.Event().wait()
+        def call(cfg, fn, inputs=None):
+            calls.append(fn)
+            if fn == 'heartbeat':
+                return dict(cancelled=True, ended=True, takeover_reason='manual takeover: test')
+            if fn == 'task_state':
+                return dict(takeover_finished=calls.count('task_state') >= 2,
+                            takeover_started_at=1., takeover_finished_at=2.)
+            return dict(stop_confirmed=True)
+        with tempfile.TemporaryDirectory() as directory:
+            cfg.output_root = directory
+            with patch.object(task, 'preflight', return_value={}), patch.object(task, 'call', side_effect=call), \
+                    patch('navgpt.robot.monitor.record_once', new_callable=AsyncMock):
+                result = asyncio.run(task.run(Adapter(), cfg))
+            self.assertEqual(result['status'], 'cancelled')
+            self.assertEqual(result['takeover_finished_at'], 2.)
+            self.assertEqual(len(contexts), 1)
+            self.assertNotIn('resume_task', calls)
+            meta = json.loads(next(Path(directory).rglob('task.json')).read_text())
+            self.assertFalse(meta['awaiting_instruction'])
+            self.assertTrue(meta['ended'])
 
     def test_driver_reports_the_robot_cancellation_reason(self):
         adapter = MagicMock()
@@ -694,88 +621,39 @@ class Go2ToolConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['turn_deg'], 0)
 
     async def test_scan_navigation_and_stop_review_payloads(self):
-        import base64
-        from io import BytesIO
-        from PIL import Image
+        import asyncio
+        from unittest.mock import Mock
         from navgpt.planner.tools.go2_tools import register
-
-        tools, calls = {}, []
-
+        tools={}
         class Registry:
-            def tool(self, **kwargs):
-                def register_tool(function):
-                    tools[function.__name__] = function
-                    return function
-                return register_tool
-
-        png = BytesIO()
-        Image.new('RGB', (16, 16)).save(png, format='PNG')
-        rgb = base64.b64encode(png.getvalue()).decode()
-        pose = dict(x=0, y=0, yaw=0, frame_id='odom', received=10, clock_error_s=.01)
-        trace = [dict(pose, x=x, received=i) for i, x in enumerate((0, .01, .1, .11))]
-        sample = dict(rgb=rgb, paired_pose=pose, places=[{'id': 0}])
-        responses = {
-            'go2__scan_surroundings': dict(status='succeeded', final_pose=pose, moves=[{}],
-                                           trajectory=trace, frames=[sample] * 4),
-            'go2__navigate_to_node': dict(status='succeeded', arrived=True, final_pose=pose, moves=[{}],
-                                          trajectory=trace, observation=sample),
-            'go2__navigate_relative': dict(status='partial', reason='goal not reached', final_pose=pose,
-                                          stop_command_sent=True, stop_confirmed=None, actual_distance_m=.11,
-                                          moves=[{'turn_diagnostics': {'feedback_age_s': .02}}],
-                                          trajectory=trace, observation=sample),
-            'go2__planner_observation': dict(rgb=rgb, pose=pose, historical=False),
-            'go2__terminate_episode': dict(ended=True, stop_confirmed=True, success=False),
-        }
-
-        def call(name, inputs):
-            calls.append((name, inputs))
-            return responses[name]
-
-        register(Registry(), call, lambda name: None, lambda data, name: None)
-        with patch.object(asyncio, 'to_thread', new_callable=AsyncMock,
-                          side_effect=lambda function, *args: function(*args)), \
-                patch.dict('os.environ', NAVGPT_INSTRUCTION='巡逻一圈'):
-            scan, *images = await tools['scan_surroundings'](turn_deg=75)
-            scan = json.loads(scan)
-            self.assertNotIn('moves', scan)
-            self.assertNotIn('trajectory', scan)
-            self.assertEqual(len(images), 9)
-            for index, metadata in enumerate(scan['frames'], 1):
-                self.assertEqual(metadata['pose'], dict(x=0, y=0, yaw=0, frame_id='odom'))
-                self.assertEqual(metadata['view_index'], index)
-                self.assertEqual(metadata['direction'], 'front')
-                self.assertEqual(metadata['turn_deg'], 0)
-                self.assertEqual(images[(index - 1) * 2], metadata['label'])
-                self.assertEqual(images[(index - 1) * 2 + 1].to_image_content().mimeType, 'image/jpeg')
-
-            route, image = await tools['navigate_to_node'](0)
-            route = json.loads(route)
-            self.assertTrue(route['arrived'])
-            self.assertNotIn('moves', route)
-            self.assertEqual(route['trajectory'], [[0, 0], [.1, 0], [.11, 0]])
-
-            result, = await tools['terminate_episode'](success=False)
-            self.assertFalse(json.loads(result)['success'])
-
-            relative, image = await tools['navigate_relative'](turn_deg=0, distance_m=.2)
-            relative = json.loads(relative)
-            original = responses['go2__navigate_relative']
-            self.assertEqual(relative, {
-                **{key: original[key] for key in ('status', 'reason', 'final_pose', 'stop_command_sent',
-                                                   'stop_confirmed', 'actual_distance_m')},
-                'move_count': 1,
-                'trajectory': [[0, 0], [.1, 0], [.11, 0]],
-                'observation': {'pose': {key: pose[key] for key in ('x', 'y', 'yaw', 'frame_id')},
-                                'places': [{'id': 0}]},
-            })
-            self.assertEqual(image.to_image_content().mimeType, 'image/png')
-            self.assertIn('turn_diagnostics', original['moves'][0])
-            self.assertEqual(original['trajectory'], trace)
-
-        self.assertNotIn('observe_forward', tools)
-        self.assertEqual(calls[0][1], {'turn_deg': 75, 'task_id': None})
-        self.assertEqual(calls[1][0], 'go2__planner_observation')
-        self.assertFalse(next(inputs for name, inputs in calls if name == 'go2__terminate_episode')['success'])
+            def tool(self,**kwargs):
+                def keep(fn): tools[fn.__name__]=fn; return fn
+                return keep
+        pose=dict(x=0,y=0,yaw=0,frame_id='odom')
+        from tests.test_go2_motion_status import png
+        image=png()
+        replies={
+            'go2__observe_forward':dict(rgb=image),
+            'go2__scan_surroundings':dict(status='succeeded',final_pose=pose,frames=[{'rgb':image}]),
+            'go2__navigate_to_node':dict(status='succeeded',arrived=True,final_pose=pose,
+                                       trajectory=[dict(x=0,y=0),dict(x=.1,y=0)],observation={'rgb':image}),
+            'go2__navigate_relative':dict(status='succeeded',final_pose=pose,moves=[{}],observation={'rgb':image}),
+            'go2__terminate_episode':dict(ended=True,stop_confirmed=True,success=False)}
+        call=Mock(side_effect=lambda name,args:replies[name])
+        register(Registry(),call,lambda _:None,lambda *args:None)
+        with patch.dict('os.environ',NAVGPT_GO2_ASYNC_ACTIONS='0'):
+            scan=await tools['scan_surroundings'](75)
+            self.assertTrue(any(not isinstance(part,str) for part in scan))
+            self.assertEqual(len(json.loads(scan[0])['frames']),1)
+            route=await tools['navigate_to_node'](0)
+            self.assertEqual(len(route),2)
+            self.assertIn('observation',json.loads(route[0]))
+            relative=await tools['navigate_relative'](0,.2)
+            self.assertEqual(len(relative),2)
+            self.assertIn('observation',json.loads(relative[0]))
+            stopped=await tools['terminate_episode'](success=False)
+            self.assertFalse(json.loads(stopped[0])['success'])
+        self.assertEqual(call.call_count,5)
 
     async def test_cancel_reaches_robot_while_motion_request_is_pending(self):
         import threading

@@ -8,7 +8,7 @@ import time
 import uuid
 from urllib.request import Request, build_opener, ProxyHandler
 
-from .go2 import TranslationProgressTimeout, TurnProgressTimeout, angle
+from .go2 import angle
 
 
 class VLABridge:
@@ -29,6 +29,7 @@ class VLABridge:
             return json.load(response)
 
     def _rpc(self, endpoint, data, deadline, frame_id, reference=None):
+        deadline = min(deadline, time.monotonic() + self.c.cfg['vla_request_timeout_s'])
         if endpoint in ('/predict', '/reset'):
             data = dict(data, request_id=data.get('request_id', uuid.uuid4().hex),
                         request_budget_s=max(.001, min(self.c.cfg['vla_request_timeout_s'], deadline-time.monotonic())))
@@ -75,14 +76,9 @@ class VLABridge:
                 continue
 
     def _validate_reference(self, reference, pose):
-        cfg = self.c.cfg
         expected = reference['pose']
-        if (time.monotonic()-reference['sampled_monotonic'] > cfg['vla_prediction_max_age_s'] or
-                pose.frame_id != expected['frame_id']):
-            raise RuntimeError('VLA prediction reference expired or changed')
-        if (math.hypot(pose.x-expected['x'], pose.y-expected['y']) > cfg['vla_pose_drift_m'] or
-                abs(angle(pose.yaw-expected['yaw'])) > cfg['vla_pose_drift_rad']):
-            raise RuntimeError('robot moved during VLA inference; discard prediction')
+        if pose.frame_id != expected['frame_id']:
+            raise RuntimeError('VLA reference coordinate frame changed')
 
     def _target(self, navigation, frame, reference):
         cfg = self.c.cfg
@@ -120,7 +116,6 @@ class VLABridge:
 
     def run(self, instruction, task_id, capture):
         c, cfg = self.c, self.c.cfg
-        min_turn = math.radians(cfg.get('vla_min_turn_deg', 0.0))
         if not isinstance(instruction, str) or not instruction.strip():
             raise ValueError('instruction must be nonempty')
         if not c.lease.acquire(blocking=False):
@@ -133,17 +128,16 @@ class VLABridge:
         if places:
             with places.lock:
                 places.waypoints=[]
-        deadline = time.monotonic()+cfg['vla_call_timeout_s']
+        deadline = time.monotonic()+cfg['action_timeout_s']
         result = dict(status='failed', reason=None, cycles=0, vla_stop_suggested=False,
                       continuation_required=True, predictions=[], vla_request_count=0,
                       vla_inference_times_s=[], vla_model_times_s=[])
         start = None
-        replanned_after_turn_stall = False
         try:
             if c.cancelled.is_set() or c.ended or c.locked:
                 raise InterruptedError(c.takeover_reason or 'task cancelled, ended or locked')
             _, start = c.check(deadline)
-            stopped = c.stop(pose_deadline=min(deadline, time.monotonic()+cfg['feedback_recovery_timeout_s']))
+            stopped = c.stop(pose_deadline=min(deadline, time.monotonic()+cfg['frame_timeout_s']))
             if stopped['stop_confirmed'] is False:
                 raise RuntimeError(stopped['reason'])
             c.check(deadline, start.frame_id)
@@ -155,7 +149,7 @@ class VLABridge:
                 self.session = task_id
             while result['cycles'] < cfg['vla_max_cycles']:
                 c.check(deadline, start.frame_id)
-                stopped = c.stop(pose_deadline=min(deadline, time.monotonic()+cfg['feedback_recovery_timeout_s']))
+                stopped = c.stop(pose_deadline=min(deadline, time.monotonic()+cfg['frame_timeout_s']))
                 if not stopped['stop_confirmed']:
                     raise RuntimeError(stopped['reason'])
                 observation = capture(after=time.monotonic(), require_pose=True, deadline=deadline)
@@ -191,31 +185,7 @@ class VLABridge:
                 dx, dy = target['x']-pose.x, target['y']-pose.y
                 distance = math.hypot(dx, dy)
                 turn = angle(math.atan2(dy, dx)-pose.yaw) if distance > cfg['position_tolerance_m'] else angle(target['yaw']-pose.yaw)
-                limit = cfg.get('vla_max_turn_rad')
-                bounded_turn = turn if limit is None else max(-limit, min(limit, turn))
-                forward = distance if limit is None or abs(turn) <= limit else 0.
-                if abs(bounded_turn) > cfg['yaw_tolerance_rad']:
-                    if not cfg['rotation_clearance_confirmed']:
-                        raise RuntimeError('VLA turn requires confirmed rotation clearance')
-                    # The shared controller can stop one yaw tolerance short of its target.
-                    bounded_turn = math.copysign(max(abs(bounded_turn), min_turn + cfg['yaw_tolerance_rad']),
-                                                 bounded_turn)
-                try:
-                    c.segment(math.degrees(bounded_turn), forward,
-                              deadline=min(deadline, time.monotonic()+cfg['action_timeout_s']),
-                              position_gain=cfg.get('vla_position_gain', cfg.get('position_gain', 1.0)),
-                              min_velocity_mps=cfg.get('vla_min_velocity_mps', cfg.get('min_velocity_mps', 0.0)))
-                except TurnProgressTimeout as exc:
-                    result['predictions'][-1]['motion_reason'] = str(exc)
-                    if replanned_after_turn_stall:
-                        raise
-                    stopped = c.motion_stop(deadline)
-                    if stopped['stop_confirmed'] is False:
-                        raise RuntimeError(stopped['reason']) from exc
-                    # Discard the stalled prefix. The next iteration captures a new
-                    # frame and its paired pose after confirming the robot has stopped.
-                    replanned_after_turn_stall = True
-                    continue
+                c.segment(math.degrees(turn), distance, deadline=deadline)
                 result['cycles'] += 1
             c.check(deadline, start.frame_id)
             result['status'] = 'succeeded'
@@ -223,14 +193,10 @@ class VLABridge:
             result.update(status='cancelled', reason=str(exc))
         except BlockingIOError as exc:
             result.update(status='blocked', reason=str(exc))
-        except TurnProgressTimeout as exc:
-            result.update(status='partial', reason=str(exc))
-        except TranslationProgressTimeout as exc:
-            result.update(status='partial' if result['cycles'] else 'failed', reason=str(exc), stalled=True)
         except Exception as exc:
             result.update(status='partial' if result['cycles'] else 'failed', reason=str(exc))
         finally:
-            stopped = c.stop() if result.get('stalled') else c.motion_stop()
+            stopped = c.motion_stop()
             result.update(stop_confirmed=stopped['stop_confirmed'], stop_reason=stopped['reason'],
                           stop_command_sent=stopped.get('stop_command_sent', stopped['stop_confirmed']))
             if stopped['stop_confirmed'] is False:

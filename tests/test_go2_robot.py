@@ -18,16 +18,19 @@ import yaml
 from PIL import Image
 
 from navgpt.robot.api import Robot
-from navgpt.robot.clearance import forward_clearance
 from navgpt.robot.config import validate_config
 from navgpt.robot.go2 import Controller, MoveError, angle
-from navgpt.robot.sensors import Sensors, Pose, RGBD
+from navgpt.robot.sensors import Sensors, Pose, RGBFrame
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def config():
-    return yaml.safe_load((ROOT / 'configs/experiments/go2.example.yaml').read_text())['robot']
+    cfg = yaml.safe_load((ROOT / 'configs/experiments/go2.example.yaml').read_text())['robot']
+    # These feedback tests use short motions. Minimum-request behavior has its
+    # own tests with the deployed thresholds.
+    cfg.update(min_turn_deg=.001, min_forward_m=.001, min_lateral_m=.001)
+    return cfg
 
 
 def motion_record(robot):
@@ -35,9 +38,8 @@ def motion_record(robot):
     return json.loads(path.read_text().splitlines()[-1])
 
 
-def frame(depth=3.):
-    return RGBD(np.zeros((12, 16, 3), dtype=np.uint8), np.full((12, 16), depth),
-                dict(fx=16., fy=16., cx=8., cy=6.),
+def frame():
+    return RGBFrame(np.zeros((12, 16, 3), dtype=np.uint8), dict(fx=16., fy=16., cx=8., cy=6.),
                 np.array([[0, 0, 1, 0], [-1, 0, 0, 0], [0, -1, 0, .45], [0, 0, 0, 1.]]),
                 100., 'hardware_clock', time.monotonic())
 
@@ -66,7 +68,7 @@ class FakeSDK:
                         self.sensors.history.append(updated)
                         if self.sensors.odometry_listener:
                             self.sensors.odometry_listener(updated)
-                    self.sensors.frame = RGBD(f.rgb, f.depth, f.intrinsics, f.camera_to_body,
+                    self.sensors.frame = RGBFrame(f.rgb, f.intrinsics, f.camera_to_body,
                                               f.sampled_ms + 1, f.time_domain, time.monotonic(), time.monotonic() - .0001)
 
     def snapshot(self):
@@ -100,10 +102,9 @@ class RobotTests(unittest.TestCase):
     def setUp(self):
         self.cfg = config()
         self.cfg.update(period_s=.001, stop_hold_s=.003, stop_timeout_s=.03,
-                        max_age_s=10., max_velocity_mps=1., max_yaw_rps=4.,
+                        max_age_s=10., velocity_limits=dict(forward_mps=[-.3,1.], lateral_mps=[-.15,.15], yaw_rps=[-4.,4.]),
                         action_timeout_s=2.,
-                        rotation_clearance_confirmed=True,odometry_max_speed_mps=1000.,odometry_max_yaw_rps=1000.,
-                        odometry_jump_margin_m=1.,odometry_jump_margin_rad=1.)
+                        )
         self.sensors = Sensors()
         self.sensors.frame = frame()
         self.sensors.pose = Pose(0, 0, 0, time.monotonic(), 'odom')
@@ -131,15 +132,15 @@ class RobotTests(unittest.TestCase):
             self.assertTrue(all(m['vx'] == m['vyaw'] == 0 and 0 < direction * m['vy'] <= .15 for m in motion_record(robot)['moves']))
 
     def test_lateral_rejects_mixed_requests_and_fails_on_no_progress(self):
-        for turn, forward, lateral in ((5, 0, .2), (0, .1, .2), (0, 0, .31), (0, 0, float('nan'))):
+        for turn, forward, lateral in ((5, 0, .2), (0, .1, .2), (0, 0, float('nan'))):
             with self.assertRaises(ValueError):
                 self.c.execute(turn, forward, lateral_m=lateral)
         self.assertEqual(self.sdk.moves, [])
         self.sdk.no_progress = True
-        self.cfg['no_progress_command_count'] = 10
+        self.cfg['action_timeout_s'] = .05
         out = self.c.execute(lateral_m=.2)
         self.assertEqual(out['status'], 'failed', out)
-        self.assertIn('no lateral progress', out['reason'])
+        self.assertIn('action timeout', out['reason'])
         self.assertTrue(out['stop_confirmed'])
 
     def test_cancel_stops_lateral_commands(self):
@@ -165,11 +166,11 @@ class RobotTests(unittest.TestCase):
             self.assertNotEqual(self.c.execute(lateral_m=-.2)['status'], 'succeeded')
             self.assertEqual(commands.call_count, count)
 
-    def test_motion_always_requires_rgbd(self):
+    def test_motion_always_requires_rgb(self):
         self.sensors.frame = None
-        self.cfg['feedback_recovery_timeout_s'] = .03
+        self.cfg['frame_timeout_s'] = .03
         result = self.c.execute(0, .3)
-        self.assertIn('feedback recovery timeout', result['reason'])
+        self.assertIn('timeout', result['reason'])
         self.assertFalse(self.sdk.moves)
 
     def test_forward_motion_uses_pose_and_stops(self):
@@ -242,34 +243,21 @@ class RobotTests(unittest.TestCase):
         self.assertEqual(result['reason'], 'position outside tolerance after stop')
         self.assertTrue(result['stop_confirmed'])
 
-    def test_relative_short_motion_uses_configured_velocity_floor(self):
-        self.cfg.update(position_gain=2., min_velocity_mps=.2, max_velocity_mps=.3)
+    def test_relative_short_motion_uses_signed_limits_without_velocity_floor(self):
+        self.cfg['position_gain'] = 2.
+        self.cfg['velocity_limits']['forward_mps'] = [-.1, .12]
         result = self.c.execute(0, .08)
         self.assertEqual(result['status'], 'succeeded', result)
+        speeds = [row['vx'] for row in result['moves']]
+        self.assertTrue(speeds)
+        self.assertLessEqual(max(speeds), .12)
+        self.assertLess(min(speeds), .12)  # Closed-loop control slows near arrival.
         self.assertTrue(result['stop_confirmed'])
-        self.assertTrue(result['moves'])
-        for row in result['moves']:
-            self.assertGreaterEqual(row['vx'], .2)
-            self.assertLessEqual(row['vx'], .3)
-            self.assertEqual(row['control']['phase'], 'forward')
-            self.assertGreater(row['control']['remaining'], self.cfg['position_tolerance_m'])
 
-    def test_turn_diagnostics_are_opt_in_and_record_command_timing(self):
-        normal = self.c.execute(20, 0)
-        self.assertTrue(normal['moves'])
-        self.assertNotIn('turn_diagnostics', normal['moves'][0])
-        self.cfg['turn_diagnostics'] = True
-        result = self.c.execute(-20, 0)
-        self.assertTrue(result['stop_confirmed'])
-        first, second = result['moves'][:2]
-        self.assertIsNone(first['turn_diagnostics']['command_gap_s'])
-        self.assertAlmostEqual(second['turn_diagnostics']['command_gap_s'],
-                               second['sent_monotonic'] - first['sent_monotonic'])
-        self.assertAlmostEqual(second['turn_diagnostics']['requested_turn_rad'], math.radians(-20))
-        self.assertLess(second['turn_diagnostics']['rotated_rad'], 0)
 
-    def test_small_turns_use_minimum_rate_and_stop_within_tolerance(self):
-        self.cfg.update(relative_min_turn_deg=0.0, turn_yaw_gain=2.0, min_turn_yaw_rps=.2, max_yaw_rps=.6)
+    def test_small_turns_slow_down_and_stop_within_tolerance(self):
+        self.cfg.update(turn_yaw_gain=2.0)
+        self.cfg['velocity_limits']['yaw_rps'] = [-.6,.6]
         for degrees in (-4., 4.):
             with self.subTest(degrees=degrees):
                 result = self.c.execute(degrees, 0)
@@ -277,13 +265,14 @@ class RobotTests(unittest.TestCase):
                 self.assertTrue(result['stop_confirmed'])
                 rates = [row['vyaw'] for row in result['moves']]
                 self.assertTrue(rates)
-                self.assertTrue(all(.2 <= abs(rate) <= .6 for rate in rates))
+                self.assertTrue(all(0 < abs(rate) <= .6 for rate in rates))
                 self.assertTrue(all(rate * degrees > 0 for rate in rates))
                 self.assertAlmostEqual(result['actual_turn_deg'], degrees,
                                        delta=math.degrees(self.cfg['yaw_tolerance_rad']))
 
     def test_turn_rate_reverses_after_overshoot(self):
-        self.cfg.update(relative_min_turn_deg=0.0, turn_yaw_gain=2., min_turn_yaw_rps=.2, max_yaw_rps=.6)
+        self.cfg.update(turn_yaw_gain=2.)
+        self.cfg['velocity_limits']['yaw_rps'] = [-.6,.6]
         original = self.sdk.move
         initial = self.sensors.pose.yaw
         overshot = False
@@ -308,8 +297,8 @@ class RobotTests(unittest.TestCase):
         self.assertAlmostEqual(out['actual_turn_deg'], 270, delta=3)
         self.assertTrue(all(yaw > 0 for _, yaw in self.sdk.moves))
 
-    def test_forward_ignores_geometric_obstacle_depth(self):
-        self.sensors.frame = frame(.4)
+    def test_forward_uses_rgb_without_depth(self):
+        self.sensors.frame = frame()
         out = self.c.execute(0, .1)
         self.assertEqual(out['status'], 'succeeded', out)
         self.assertTrue(self.sdk.moves)
@@ -322,7 +311,7 @@ class RobotTests(unittest.TestCase):
         self.assertIn('odometry', out['reason'])
         self.assertFalse(self.sdk.moves)
 
-    def test_stale_rgbd_never_moves(self):
+    def test_stale_rgb_never_moves(self):
         self.sdk.close()
         self.cfg['max_age_s'] = .01
         self.cfg['action_timeout_s'] = .06
@@ -365,7 +354,7 @@ class RobotTests(unittest.TestCase):
                 self.assertTrue(worker.is_alive())
                 self.assertEqual(len(self.sdk.moves), 1)
                 self.assertFalse(robot.call('go2__heartbeat', {'task_id': 'task'})['cancelled'])
-                self.assertFalse(robot.health()['rgbd_ready'])
+                self.assertFalse(robot.health()['rgb_ready'])
             finally:
                 with self.sensors.lock:
                     self.sensors.frame = frame()
@@ -392,25 +381,24 @@ class RobotTests(unittest.TestCase):
         self.assertIn('rgb', output[0])
         self.assertFalse(self.sdk.moves)
 
-    def test_stationary_feedback_stops_before_action_deadline(self):
+    def test_stationary_feedback_stops_at_action_deadline(self):
         self.sdk.no_progress = True
-        self.cfg.update(action_timeout_s=1., no_progress_command_count=10, confirm_motion_stop=False)
+        self.cfg.update(action_timeout_s=.05, confirm_motion_stop=True)
         out = self.c.execute(0, .3)
         self.assertEqual(out['status'], 'failed')
-        self.assertIn('no forward progress', out['reason'])
-        self.assertTrue(out['stalled'])
-        self.assertEqual(self.c.no_progress_count, 1)
+        self.assertIn('action timeout', out['reason'])
+        self.assertEqual(self.c.no_progress_count, 0)
         self.assertTrue(self.sdk.moves)
         self.assertTrue(out['stop_confirmed'])
         self.assertFalse(self.c.cancelled.is_set())
 
     def test_stalled_turn_stops_and_does_not_advance_to_forward_phase(self):
         self.sdk.no_progress = True
-        self.cfg.update(turn_no_progress_timeout_s=.04, turn_progress_min_deg=2., action_timeout_s=1.)
+        self.cfg.update(action_timeout_s=.05)
         out = self.c.execute(20, .7)
         self.assertEqual(out['status'], 'failed')
-        self.assertIn('no turn progress', out['reason'])
-        self.assertEqual(self.c.no_progress_count, 1)
+        self.assertIn('action timeout', out['reason'])
+        self.assertEqual(self.c.no_progress_count, 0)
         self.assertTrue(out['moves'])
         self.assertTrue(all(move['vx'] == 0 for move in out['moves']))
         self.assertTrue(out['stop_confirmed'])
@@ -430,7 +418,7 @@ class RobotTests(unittest.TestCase):
         with patch.object(self.sdk, 'move', side_effect=rock):
             out = self.c.execute(0, .70)
         self.assertEqual(out['status'], 'partial')
-        self.assertIn('no forward progress', out['reason'])
+        self.assertIn('action timeout', out['reason'])
         self.assertAlmostEqual(out['actual_distance_m'], .33, delta=.02)
         self.assertTrue(out['stop_confirmed'])
 
@@ -651,15 +639,16 @@ class RobotTests(unittest.TestCase):
                     with urlopen(request, timeout=2) as response:
                         return json.load(response)['outputs']
                 self.assertTrue(call('begin_task')['accepted'])
-                initial = call('planner_observation')
+                initial = call('observe_forward')
                 self.assertIn('rgb', initial)
                 self.assertEqual(call('observe_node', place=initial['node_id'])['rgb'], initial['rgb'])
                 self.assertEqual(len(call('observe_node')['places']), 1)
                 out = call('navigate_relative', turn_deg=0, distance_m=.2)
                 self.assertEqual(out['status'], 'succeeded', out)
-                self.assertIn('rgb', out['observation'])
+                self.assertNotIn('observation',out)
+                self.assertIn('rgb',call('observe_forward'))
                 self.assertTrue(out['trajectory'])
-                self.assertEqual(len(call('scan_surroundings', turn_deg=60)['frames']), 2)
+                self.assertNotIn('frames', call('scan_surroundings', turn_deg=60))
                 self.assertTrue(call('terminate_episode')['ended'])
             finally:
                 server.shutdown()
@@ -672,8 +661,8 @@ class RobotTests(unittest.TestCase):
         robot = Robot(self.c, self.sensors)
         self.addCleanup(robot.close)
         robot.call('go2__begin_task', {'task_id': 'task'})
-        first = robot.call('go2__planner_observation', {'task_id': 'task'})
-        second = robot.call('go2__planner_observation', {'task_id': 'task'})
+        first = robot.call('go2__observe_forward', {'task_id': 'task'})
+        second = robot.call('go2__observe_forward', {'task_id': 'task'})
         self.assertEqual((first['node_id'], second['node_id']), (0, 0))
         before = (len(self.sdk.moves), self.sdk.stops)
         self.sensors.frame = self.sensors.pose = None
@@ -729,54 +718,35 @@ class RobotTests(unittest.TestCase):
         self.assertEqual(len(out['frames']), 2)
         self.assertAlmostEqual(self.sensors.pose.yaw, math.pi/2, delta=.04)
 
-    def test_scan_requires_rotation_clearance(self):
-        self.cfg['rotation_clearance_confirmed'] = False
-        out = self.c.execute(turn_deg=90, scan=True, capture=lambda **_: {})
-        self.assertIn('clearance', out['reason'])
-        self.assertFalse(self.sdk.moves)
+    def test_scan_runs_without_manual_clearance_switch(self):
+        out = self.c.execute(turn_deg=30, scan=True, capture=lambda **_: {})
+        self.assertEqual(out['status'], 'succeeded', out)
+        self.assertTrue(self.sdk.moves)
+        self.assertAlmostEqual(out['actual_turn_deg'], 30, delta=2)
 
-    def test_startup_can_claim_takeover_but_requires_safe_handback(self):
+    def test_takeover_start_and_end_are_recorded_and_cannot_resume(self):
         robot = Robot(self.c, self.sensors)
         self.addCleanup(robot.close)
-        reason = 'manual takeover: wireless controller input'
-        self.c.manual_takeover(reason)
+        robot.call('go2__begin_task', {'task_id': 'task'})
+        robot.call('go2__manual_takeover', {'source': 'test'})
         self.c.takeover_stop.join(timeout=1)
-        self.sdk.takeover = threading.Event()
-        self.sdk.takeover.set()
-        with self.assertRaises(ValueError):
-            robot.call('go2__begin_task', {'task_id': 'startup'})
-        claimed = robot.call('go2__begin_task', {'task_id': 'startup', 'accept_takeover': True})
-        self.assertEqual(claimed['takeover_reason'], reason)
-        self.assertTrue(self.c.locked)
-        self.assertTrue(self.c.cancelled.is_set())
-        self.assertEqual(robot.call('go2__navigate_relative', {
-            'task_id': 'startup', 'turn_deg': 0, 'distance_m': .1})['status'], 'cancelled')
-        with self.assertRaises(ValueError):
-            robot.call('go2__begin_task', {'task_id': 'other', 'accept_takeover': True})
-        inputs = {'task_id': 'startup', 'new_task_id': 'resumed'}
-        with patch.object(self.sdk, 'rearm', create=True) as rearm:
-            with patch.object(self.c, 'stop', return_value={'stop_confirmed': False}):
-                with self.assertRaises(RuntimeError):
-                    robot.call('go2__resume_task', inputs)
-                rearm.assert_not_called()
-            rearm.side_effect = RuntimeError('remote is active')
-            with self.assertRaisesRegex(RuntimeError, 'remote is active'):
-                robot.call('go2__resume_task', inputs)
-            self.assertEqual(robot.task_id, 'startup')
-            self.assertTrue(self.c.locked)
-            rearm.side_effect = self.sdk.takeover.clear
-            robot.call('go2__resume_task', inputs)
-        self.assertEqual(robot.task_id, 'resumed')
-        self.assertIsNone(self.c.takeover_reason)
-        self.assertFalse(self.c.locked)
-        self.assertFalse(self.c.cancelled.is_set())
+        state = robot.call('go2__task_state', {'task_id': 'task'})
+        self.assertFalse(state['takeover_finished'])
+        self.assertTrue(state['cancelled'])
+        robot.call('go2__manual_takeover', {'source': 'test', 'active': False})
+        state = robot.call('go2__task_state', {'task_id': 'task'})
+        self.assertTrue(state['takeover_finished'])
+        self.assertTrue(state['ended'])
+        self.assertGreaterEqual(state['takeover_finished_at'], state['takeover_started_at'])
+        with self.assertRaisesRegex(RuntimeError, 'manual takeover ends'):
+            robot.call('go2__resume_task', {'task_id': 'task', 'new_task_id': 'next'})
         self.assertFalse(self.sdk.moves)
 
     def test_observation_and_health_do_not_move(self):
         robot = Robot(self.c, self.sensors)
         self.addCleanup(robot.close)
         robot.call('go2__begin_task', {'task_id': 'task'})
-        out = robot.call('go2__planner_observation', {'task_id': 'task'})
+        out = robot.call('go2__observe_forward', {'task_id': 'task'})
         self.assertIn('rgb', out)
         with Image.open(BytesIO(base64.b64decode(out['rgb']))) as rgb:
             self.assertEqual(rgb.size, (16, 12))
@@ -807,7 +777,7 @@ class RobotTests(unittest.TestCase):
         reason = 'SSH onboard control status stale or invalid'
         with patch.object(self.sdk, 'control_unavailable_reason', return_value=reason, create=True):
             health = robot.health()
-        self.assertTrue(health['rgbd_ready'])
+        self.assertTrue(health['rgb_ready'])
         self.assertTrue(health['sdk_ready'])
         self.assertFalse(health['control_ready'])
         self.assertFalse(health['motion_ready'])
@@ -841,14 +811,14 @@ class RobotTests(unittest.TestCase):
         self.assertTrue(robot.call('go2__terminate_episode', {'task_id': 'task'})['ended'])
         self.assertTrue(robot.call('go2__terminate_episode', {'task_id': 'task'})['stop_confirmed'])
 
-    def test_automatic_image_reuses_fresh_cache_without_motion_or_next_frame_wait(self):
+    def test_explicit_observation_reuses_fresh_cache_without_motion_or_next_frame_wait(self):
         robot = Robot(self.c, self.sensors)
         self.addCleanup(robot.close)
         robot.call('go2__begin_task', {'task_id': 'task'})
         self.sdk.close()  # No future frames: a cached fresh frame must suffice.
         with self.c.lease, patch.object(self.c, 'stop', side_effect=AssertionError('camera must not stop')):
-            first = robot.call('go2__planner_observation', {'task_id': 'task'})
-            second = robot.call('go2__planner_observation', {'task_id': 'task'})
+            first = robot.call('go2__observe_forward', {'task_id': 'task'})
+            second = robot.call('go2__observe_forward', {'task_id': 'task'})
         self.assertEqual(first['sampled_ms'], second['sampled_ms'])
         self.assertTrue(first['motion_active'])
         self.assertTrue(first['at_start'])
@@ -859,12 +829,12 @@ class RobotTests(unittest.TestCase):
             stale = time.monotonic() - 100
             self.sensors.frame = replace(self.sensors.frame, received=stale, sampled_monotonic=stale)
         with patch.object(self.c.cancelled, 'wait', side_effect=AssertionError('do not wait for a new frame')):
-            feedback = robot.call('go2__planner_observation', {'task_id': 'task'})
+            feedback = robot.call('go2__observe_forward', {'task_id': 'task'})
             self.assertFalse(feedback['observation_available'])
             self.assertIn('stale', feedback['observation_error'])
             self.assertNotIn('rgb', feedback)
-        with self.assertRaisesRegex(ValueError, 'unsupported'):
-            robot.call('go2__observe_forward', {'task_id': 'task'})
+        with self.assertRaisesRegex(ValueError, 'accepts no parameters'):
+            robot.call('go2__observe_forward', {'task_id': 'task', 'unexpected': True})
 
     def test_driver_stop_is_separate_from_camera_and_preserves_the_task(self):
         robot = Robot(self.c, self.sensors)
@@ -873,7 +843,7 @@ class RobotTests(unittest.TestCase):
         robot.call('go2__begin_task', task_inputs)
         self.assertTrue(robot.call('go2__confirm_stop', task_inputs)['stop_confirmed'])
         stops = self.sdk.stops
-        evidence = robot.call('go2__planner_observation', task_inputs)
+        evidence = robot.call('go2__observe_forward', task_inputs)
         self.assertEqual(self.sdk.stops, stops)
         self.assertTrue(self.c.last_stop['stop_confirmed'])
         self.assertTrue(evidence['rgb'])
@@ -930,89 +900,27 @@ class RobotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.sensors.update_odometry(0, 0, 0, 'odom', time.monotonic() - 200)
 
-    def test_unknown_depth_pixels_do_not_gate_forward_motion(self):
-        for depth in (0., float('nan'), .1):
-            with self.subTest(depth=depth):
-                self.sensors.frame = frame(depth)
-                out = self.c.execute(0, .1)
-                self.assertEqual(out['status'], 'succeeded', out)
-                self.assertTrue(out['stop_confirmed'])
+    def test_rgb_only_frame_authorizes_motion_without_depth_fields(self):
+        self.assertFalse(hasattr(self.sensors.frame, 'depth'))
+        self.assertFalse(hasattr(self.sensors.frame, 'depth_sampled_monotonic'))
+        result = self.c.execute(0, .1)
+        self.assertEqual(result['status'], 'succeeded', result)
         self.assertTrue(self.sdk.moves)
 
-    def test_forward_clearance_distinguishes_hits_missing_depth_and_blind_space(self):
-        dimensions = self.cfg['body_dimensions_m']
-        clearance = dict(floor_z_m=0., margin_m=.03, min_depth_m=.2)
-        sample = frame()
-        transform = sample.camera_to_body.copy()
-        transform[2, 3] = .2
-        sample = replace(sample, camera_to_body=transform,
-                         intrinsics=dict(fx=25., fy=25., cx=32., cy=24.),
-                         depth=np.full((48, 64), 3.))
-        for point, depth, status in (
-                ((24, 32), 3., 'clear'), ((24, 32), .5, 'blocked'),
-                ((24, 32), .25, 'unknown'), ((24, 32), 0., 'unknown'),
-                ((24, 44), .5, 'clear'), ((15, 32), .5, 'blocked'),
-                ((9, 32), .5, 'clear'), ((34, 32), .5, 'clear')):
-            with self.subTest(point=point, depth=depth):
-                image = sample.depth.copy()
-                image[point] = depth
-                check = forward_clearance(replace(sample, depth=image), dimensions, clearance, .4)
-                self.assertEqual(check['status'], status, check)
-        blind = dict(clearance, min_depth_m=.4)
-        self.assertEqual(forward_clearance(sample, dimensions, blind, .4)['status'], 'unknown')
-        narrow = replace(sample, intrinsics=dict(sample.intrinsics, fy=60.))
-        self.assertEqual(forward_clearance(narrow, dimensions, clearance, .4)['status'], 'unknown')
 
-    def test_configured_forward_clearance_gates_execution_without_planner_query(self):
-        self.cfg.update(forward_clearance=dict(floor_z_m=0., margin_m=.03, min_depth_m=.2),
-                        odometry_max_speed_mps=2., odometry_max_yaw_rps=4.)
-        validate_config(self.cfg)
-        robot = Robot(self.c, self.sensors)
-        self.addCleanup(robot.close)
-        robot.call('go2__begin_task', {'task_id': 'task'})
-        for depth, expected in ((.42, 'blocked'), (0., 'unknown'), (3., 'clear')):
-            with self.subTest(depth=depth):
-                sample = frame()
-                transform = sample.camera_to_body.copy()
-                transform[2, 3] = .2
-                with self.sensors.lock:
-                    self.sensors.frame = replace(sample, camera_to_body=transform,
-                        intrinsics=dict(fx=25., fy=25., cx=32., cy=24.),
-                        depth=np.full((48, 64), depth))
-                outcome = self.c.execute(0, .2)
-                self.assertTrue(outcome['stop_confirmed'], outcome)
-                if expected == 'clear':
-                    self.assertEqual(outcome['status'], 'succeeded', outcome)
-                    self.assertGreater(len(self.sdk.moves), 0)
-                else:
-                    self.assertEqual(outcome['status'], 'blocked', outcome)
-                    self.assertIn('forward clearance ' + expected, outcome['reason'])
-                    self.assertEqual(self.sdk.moves, [])
 
-    def test_front_mounted_camera_counts_hits_and_preserves_near_blind_space(self):
-        dimensions = self.cfg['body_dimensions_m']
-        clearance = dict(floor_z_m=0., margin_m=.03, min_depth_m=.2)
-        sample = frame()
-        transform = sample.camera_to_body.copy()
-        transform[:3, 3] = (dimensions['length'] / 2, 0., .20)
-        for depth, expected in ((.30, 'blocked'), (3., 'unknown')):
-            with self.subTest(depth=depth):
-                front = replace(sample, camera_to_body=transform, depth=np.full((12, 16), depth))
-                result = forward_clearance(front, dimensions, clearance, .4)
-                self.assertEqual(result['status'], expected, result)
 
     def test_config_requires_measured_fields(self):
         validate_config(config())
-        for cap in (0, 64):
-            cfg = dict(config(), place_max_nodes=cap)
-            validate_config(cfg)
-        for cap in (-1, True, 1.5):
+        for key in ('rgbd_max_skew_s', 'remote_axis_deadzone', 'remote_takeover_key_mask',
+                    'require_remote_feedback', 'remote_topic', 'turn_diagnostics'):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                validate_config(dict(config(), **{key: 1}))
+        for bounds in ([1.,2.], [-2.,-1.], [0.,0.], [float('nan'),1.], [False,1.]):
+            cfg = config()
+            cfg['velocity_limits']['forward_mps'] = bounds
             with self.assertRaises(ValueError):
-                validate_config(dict(config(), place_max_nodes=cap))
-        cfg = config()
-        cfg['max_velocity_mps'] = float('nan')
-        with self.assertRaises(ValueError):
-            validate_config(cfg)
+                validate_config(cfg)
         for values in ((90, -1), (float('nan'), 0), (True, 0), (0, float('inf'))):
             with self.assertRaises(ValueError):
                 self.c.execute(*values)
@@ -1045,17 +953,15 @@ class SDKAdapterTests(unittest.TestCase):
             'unitree_sdk2py.idl.unitree_go.msg.dds_': SimpleNamespace(SportModeState_=object, WirelessController_=object, LowState_=object),
         }
         with patch.dict(sys.modules, modules):
-            sdk = SDK(dict(config(), require_remote_feedback=False))
+            sdk = SDK(config())
         factory.assert_called_once_with(0, config()['network_interface'])
         client.Init.assert_called_once()
         client.Move.assert_not_called()
         client.SwitchSet.assert_called_once_with(True)
         client.UseRemoteCommandFromApi.assert_not_called()
-        self.assertEqual(subscriber.call_count, 3)
+        self.assertEqual(subscriber.call_count, 2)
         subscriber.assert_any_call(config()['state_topic'], object)
-        subscriber.assert_any_call(config()['remote_topic'], object)
         subscriber.return_value.Init.assert_any_call(sdk._state, 10)
-        subscriber.return_value.Init.assert_any_call(sdk._remote, 10)
         sdk._state(SimpleNamespace(position=[0., 0., 0.], velocity=[0, 0, 0], yaw_speed=0,
                                   imu_state=SimpleNamespace(rpy=[0, 0, 1]), error_code=0,
                                   stamp=SimpleNamespace(sec=1, nanosec=2)))
@@ -1070,52 +976,39 @@ class SDKAdapterTests(unittest.TestCase):
         self.assertEqual(client.Move.call_args_list,
                          [call(.1, 0., .2), call(.2, 0., .0), call(0., -.12, 0.), call(0., 0., 0.)])
         self.assertEqual(client.UseRemoteCommandFromApi.call_args_list, [call(True), call(False)])
-        self.assertEqual(subscriber.return_value.Close.call_count, 3)
+        self.assertEqual(subscriber.return_value.Close.call_count, 2)
 
-    def test_d455_alignment_units_intrinsics_and_shared_cache(self):
+    def test_d455_captures_color_only_without_depth_or_alignment(self):
         import sys
         from types import SimpleNamespace
         from unittest.mock import MagicMock
         from navgpt.robot.sensors import D455
         sensors = Sensors()
         rs = MagicMock()
-        rs.stream.color, rs.stream.depth = 'color', 'depth'
-        rs.format.rgb8, rs.format.z16 = 'rgb8', 'z16'
-        rs.pipeline.return_value.start.return_value.get_device.return_value.first_depth_sensor.return_value.get_depth_scale.return_value = .001
-        color, depth = MagicMock(), MagicMock()
-        color.get_data.return_value = np.zeros((2, 2, 3), dtype=np.uint8)
-        color.get_timestamp.return_value = 1234
+        rs.stream.color = 'color'
+        rs.format.rgb8 = 'rgb8'
+        color = MagicMock()
+        color.get_data.return_value = np.zeros((2,2,3), dtype=np.uint8)
+        color.get_timestamp.return_value = 1234.
         color.get_frame_timestamp_domain.return_value = 'hardware_clock'
-        depth.get_timestamp.return_value = 1224
-        depth.get_frame_timestamp_domain.return_value = 'hardware_clock'
-        depth.get_data.return_value = np.full((2, 2), 1200, dtype=np.uint16)
-        depth.profile.as_video_stream_profile.return_value.intrinsics = SimpleNamespace(
-            fx=2, fy=2, ppx=1, ppy=1, model='none', coeffs=[0] * 5)
-        aligned = rs.align.return_value.process.return_value
-        aligned.get_color_frame.return_value, aligned.get_depth_frame.return_value = color, depth
-
-        def next_frame(timeout_ms):
-            if rs.pipeline.return_value.try_wait_for_frames.call_count < 2:
-                return False, None
-            return True, rs.frameset.return_value
-
-        rs.pipeline.return_value.try_wait_for_frames.side_effect = next_frame
+        color.profile.as_video_stream_profile.return_value.intrinsics = SimpleNamespace(
+            fx=2, fy=2, ppx=1, ppy=1, model='none', coeffs=[0]*5)
+        rs.frameset.return_value.get_color_frame.return_value = color
+        rs.pipeline.return_value.try_wait_for_frames.return_value = (True, rs.frameset.return_value)
         camera = D455(sensors, config()['camera'])
-        with patch.dict(sys.modules, {'pyrealsense2': rs}):
+        with patch.dict(sys.modules, {'pyrealsense2':rs}):
             camera.start()
-            deadline = time.monotonic() + 1
-            while sensors.frame is None and time.monotonic() < deadline:
+            deadline = time.monotonic()+1
+            while sensors.frame is None and time.monotonic()<deadline:
                 time.sleep(.001)
             camera.close()
         self.assertIsNotNone(sensors.frame)
         self.assertIsNone(sensors.error)
-        np.testing.assert_allclose(sensors.frame.depth, 1.2)
-        self.assertEqual(sensors.frame.intrinsics['fx'], 2)
-        self.assertEqual(sensors.frame.time_domain, 'hardware_clock')
-        self.assertAlmostEqual(sensors.frame.sampled_monotonic-sensors.frame.depth_sampled_monotonic,.01,places=6)
-        rs.align.assert_called_once_with('color')
-        rs.pipeline.assert_called_once()
-        self.assertIn(unittest.mock.call('color', 640, 480, 'rgb8', 30), rs.config.return_value.enable_stream.call_args_list)
+        self.assertFalse(hasattr(sensors.frame, 'depth'))
+        self.assertEqual(sensors.frame.intrinsics['fx'],2)
+        rs.config.return_value.enable_stream.assert_called_once_with('color',640,480,'rgb8',30)
+        rs.align.assert_not_called()
+        rs.pipeline.return_value.start.return_value.get_device.assert_not_called()
         rs.pipeline.return_value.stop.assert_called_once()
 
 

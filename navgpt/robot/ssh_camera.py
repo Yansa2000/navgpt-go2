@@ -1,4 +1,4 @@
-"""Lossless onboard RGB-D stream using the SSH adapter's calibrated clock."""
+"""Lossless onboard RGB stream using the SSH adapter's calibrated clock."""
 import json
 import logging
 import shlex
@@ -10,7 +10,7 @@ import zlib
 
 import numpy as np
 
-from .sensors import RGBD
+from .sensors import RGBFrame
 from .ssh import remote_path, ssh_command
 
 
@@ -22,7 +22,7 @@ def read_exact(stream, size):
     while len(data) < size:
         chunk = stream.read(size-len(data))
         if not chunk:
-            raise RuntimeError('SSH RGB-D stream closed')
+            raise RuntimeError('SSH RGB stream closed')
         data.extend(chunk)
     return bytes(data)
 
@@ -67,37 +67,37 @@ class SSHCamera:
                 self.receive(self.process.stdout)
         except Exception as error:
             if not self.quit.is_set():
-                self.sensors.error = 'SSH RGB-D capture failed: ' + str(error)
+                self.sensors.error = 'SSH RGB capture failed: ' + str(error)
 
     def receive(self, stream):
         metadata_size, payload_size = struct.unpack('!II', read_exact(stream, 8))
         width, height = self.config['width'], self.config['height']
-        expected = width*height*5
+        expected = width*height*3
         if not 0 < metadata_size <= 8192 or not 0 < payload_size <= expected+65536:
-            raise ValueError('invalid RGB-D packet size')
+            raise ValueError('invalid RGB packet size')
         metadata = json.loads(read_exact(stream, metadata_size))
         payload = read_exact(stream, payload_size)
         received = time.monotonic()
-        if (metadata['protocol'] != 1 or type(metadata['sequence']) is not int
+        if metadata.get('protocol') != 2:
+            raise ValueError('RGB camera protocol 2 required; rebuild the onboard go2_camera')
+        if (type(metadata['sequence']) is not int
                 or metadata['sequence'] <= self.sequence
                 or (metadata['width'], metadata['height']) != (width, height)):
-            raise ValueError('invalid RGB-D dimensions or sequence')
+            raise ValueError('invalid RGB dimensions or sequence')
         decoder = zlib.decompressobj()
         pixels = decoder.decompress(payload, expected+1)
         if len(pixels) != expected or not decoder.eof or decoder.unused_data:
-            raise ValueError('invalid RGB-D pixel payload')
+            raise ValueError('invalid RGB pixel payload')
         offset, uncertainty = self.sdk._clock_bounds(received)
         if offset is None:
             raise RuntimeError('SSH camera clock is not calibrated')
         bound = self.sensors.cfg['camera_time_latency_bound_s']
         sampled = metadata['sampled_remote'] + offset - bound
-        depth_sampled = metadata['depth_remote'] + offset - bound
-        scale = metadata['scale']
         intrinsics = metadata['intrinsics']
-        values = [metadata['sampled_ms'], sampled, depth_sampled, scale, *[intrinsics[k] for k in ('fx', 'fy', 'cx', 'cy')],
+        values = [metadata['sampled_ms'], sampled, *[intrinsics[k] for k in ('fx', 'fy', 'cx', 'cy')],
                   *intrinsics['coefficients']]
-        if not all(np.isfinite(value) for value in values) or scale <= 0 or min(intrinsics['fx'], intrinsics['fy']) <= 0:
-            raise ValueError('invalid RGB-D calibration or timestamp')
+        if not all(np.isfinite(value) for value in values) or min(intrinsics['fx'], intrinsics['fy']) <= 0:
+            raise ValueError('invalid RGB calibration or timestamp')
         source_stamp = metadata['sampled_ms']
         domain = metadata['time_domain']
         if (self.previous_source_stamp is not None and
@@ -109,15 +109,11 @@ class SSHCamera:
         self.sequence = metadata['sequence']
         self.previous_source_stamp, self.domain = source_stamp, domain
         color_age = received - sampled
-        depth_age = received - depth_sampled
-        skew = abs(sampled - depth_sampled)
         max_age = self.sensors.cfg['max_age_s']
-        max_skew = self.sensors.cfg['rgbd_max_skew_s']
-        if not (0 <= color_age <= max_age and 0 <= depth_age <= max_age and skew <= max_skew):
-            reason = (f'discarded SSH RGB-D frame {self.sequence}: color age {color_age:.3f}s, '
-                      f'depth age {depth_age:.3f}s, skew {skew:.6f}s '
-                      f'(limits {max_age:.3f}s age, {max_skew:.6f}s skew)')
-            self.sensors.rgbd_rejection = reason
+        if not (0 <= color_age <= max_age):
+            reason = (f'discarded SSH RGB frame {self.sequence}: color age {color_age:.3f}s, '
+                      f'(limit {max_age:.3f}s age)')
+            self.sensors.rgb_rejection = reason
             if not self.rejecting_frames:
                 logger.warning('%s', reason)
                 self.rejecting_frames = True
@@ -130,19 +126,18 @@ class SSHCamera:
             return
         rgb_size = width*height*3
         rgb = np.frombuffer(pixels[:rgb_size], dtype=np.uint8).reshape(height, width, 3).copy()
-        depth = np.frombuffer(pixels[rgb_size:], dtype='<u2').reshape(height, width).astype(float)*scale
         # librealsense uses capitalized names in its C++ string representation.
         intrinsics['distortion_model'] = intrinsics['distortion_model'].lower().replace(' ', '_')
-        frame = RGBD(rgb, depth, intrinsics, np.asarray(self.config['camera_to_body'], dtype=float),
+        frame = RGBFrame(rgb, intrinsics, np.asarray(self.config['camera_to_body'], dtype=float),
                      metadata['sampled_ms'], metadata['time_domain'], received,
-                     sampled, bound+uncertainty, depth_sampled,
+                     sampled, bound+uncertainty,
                      getattr(self.sdk, 'pairing_clock', None), metadata['sampled_remote']-bound, bound)
         self.previous_stamp = sampled
         self.previous_remote_stamp = metadata['sampled_remote']
         self.rejecting_frames = False
         with self.sensors.lock:
             self.sensors.frame = frame
-            self.sensors.rgbd_rejection = None
+            self.sensors.rgb_rejection = None
 
     def close(self):
         self.quit.set()

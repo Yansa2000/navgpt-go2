@@ -161,8 +161,8 @@ class OpenAICompatiblePlannerRuntime:
 
     async def run(self, ctx, sink):
         try:
-            from ..observations import MotionObservationStream
-            async with MotionObservationStream(ctx, sink):
+            from ..motion_status import MotionStatusStream
+            async with MotionStatusStream(ctx, sink):
                 return await self._run(ctx, sink)
         except Exception as exc:
             # anyio task groups can wrap the useful provider/MCP error.
@@ -181,8 +181,15 @@ class OpenAICompatiblePlannerRuntime:
                                        env={**os.environ, **spec["env"]}, cwd=str(ctx.workdir))
         usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}
         context = NavigationContext(cfg)
+        from ..motion_status import prompt_blocks
+        async def input_content(text):
+            blocks = await prompt_blocks(ctx, text, sink)
+            if isinstance(blocks, list):
+                trim_old_images(messages, max(0, cfg.go2_planner_history_images - 1))
+            return blocks
         messages = [{"role": "system", "content": ctx.briefing},
                     {"role": "user", "content": ctx.first_prompt}]
+        messages[-1]['content'] = await input_content(ctx.first_prompt)
         async with stdio_client(server) as (read, write):
             async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=ctx.timeout)) as session:
                 await session.initialize()
@@ -202,29 +209,11 @@ class OpenAICompatiblePlannerRuntime:
                         for response_index in (count() if ctx.max_turns is None else range(ctx.max_turns)):
                             if ctx.user_messages:
                                 while (message := ctx.user_messages.poll()) is not None:
-                                    messages.append({'role': 'user', 'content': message['text']})
+                                    messages.append({'role': 'user', 'content': await input_content(message['text'])})
                                     ctx.user_messages.acknowledge(message)
-                            # Tool images already supply the next decision. Add a cached
-                            # current view for startup or a new user message without one.
-                            from ..observations import prompt_blocks, enabled as automatic_images
-                            last = messages[-1]
-                            has_image = (isinstance(last.get('content'), list) and
-                                         any(b.get('type') == 'image_url' for b in last['content']))
-                            stream = getattr(ctx, 'observation_stream', None)
-                            if automatic_images(ctx) and (not has_image or (stream and stream.task and stream.pending_results)) and not (sink.last_step_result or {}).get('ended'):
-                                initial = not any(m.get('role') == 'assistant' for m in messages)
-                                text = ('\n'.join(m['content'] for m in messages[1:]
-                                                 if isinstance(m.get('content'), str))
-                                        if initial else '当前环境自动更新。')
-                                visual = await prompt_blocks(ctx, text, sink)
-                                trim_old_images(messages, max(0, cfg.go2_planner_history_images - 1) if cfg.platform == "go2" else 0)
-                                if initial:
-                                    # Keep the initial multimodal prompt inside the pinned
-                                    # task prefix; history compaction expects complete
-                                    # assistant/tool exchanges after that prefix.
-                                    messages[1:] = [{'role': 'user', 'content': visual}]
-                                else:
-                                    messages.append({'role': 'user', 'content': visual})
+                            stream = getattr(ctx, 'motion_status_stream', None)
+                            if stream and stream.pending_results:
+                                messages.append({'role': 'user', 'content': await input_content('动作完成反馈。')})
                             event = context.compact(messages, tools)
                             if event is not None:
                                 sink.emit("context_compaction", event)
@@ -318,25 +307,19 @@ class OpenAICompatiblePlannerRuntime:
                             if cfg.platform == "go2" and (sink.last_step_result or {}).get("episode_over"):
                                 return SessionOutcome(turns=sink.planner_turns.count, usage=usage, subtype="success",
                                                       extra={"turn_unit": TURN_UNIT})
-                            if not calls and stream and stream.task and (stream.active or stream.pending_results or stream.waiting_for_frame):
-                                messages.append({'role': 'assistant', 'content': msg.get('content') or '继续监测当前动作。'})
-                                if stream.waiting_for_frame:
-                                    message = await stream.wait_for_recovery_or_message()
-                                    if message:
-                                        messages.append({'role': 'user', 'content': message['text']})
-                                        ctx.user_messages.acknowledge(message)
-                                else:
-                                    await stream.next_delivery()
+                            if not calls and stream and stream.task and (stream.active or stream.pending_results):
+                                messages.append({'role': 'assistant', 'content': msg.get('content') or '等待当前动作完成。'})
+                                await stream.next_delivery()
                                 continue
                             if not calls:
                                 if ctx.user_messages and not (sink.last_step_result or {}).get('ended'):
                                     if ctx.max_turns is not None and response_index + 1 >= ctx.max_turns:
                                         return SessionOutcome(turns=sink.planner_turns.count, usage=usage, subtype='error_max_turns')
                                     messages.append({'role': 'assistant', 'content': msg.get('content') or ''})
-                                    from ..observations import confirm_wait_stop
+                                    from ..motion_status import confirm_wait_stop
                                     await confirm_wait_stop(ctx, sink)
                                     message = await ctx.user_messages.receive(waiting=True)
-                                    messages.append({'role': 'user', 'content': message['text']})
+                                    messages.append({'role': 'user', 'content': await input_content(message['text'])})
                                     ctx.user_messages.acknowledge(message)
                                     continue
                                 stopped = bool((sink.last_step_result or {}).get("episode_over"))

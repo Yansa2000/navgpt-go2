@@ -20,7 +20,7 @@ def main():
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument('--feedback-only', action='store_true', help='Print SSH feedback without camera or control')
     checks.add_argument('--check-ssh', action='store_true', help='Check SSH feedback and ObstaclesAvoidClient without movement commands')
-    checks.add_argument('--check-rgbd', action='store_true', help='Read camera and pose feedback without control')
+    checks.add_argument('--check-rgb', action='store_true', help='Read camera and pose feedback without control')
     args = parser.parse_args()
     settings = load(args.config, args.paths)
     if settings.data.get('platform') != 'go2':
@@ -36,17 +36,17 @@ def main():
         sdk_type = SSHSDK
     else:
         sdk_type = SDK
-    if args.feedback_only or args.check_ssh or args.check_rgbd:
+    if args.feedback_only or args.check_ssh or args.check_rgb:
         if config.get('transport') != 'ssh':
             parser.error('SSH checks require robot.transport: ssh')
         sensors = Sensors(config)
         try:
-            sdk = sdk_type(config, sensors, read_only=args.feedback_only or args.check_rgbd, check_only=args.check_ssh)
+            sdk = sdk_type(config, sensors, read_only=args.feedback_only or args.check_rgb, check_only=args.check_ssh)
         except (OSError, RuntimeError) as error:
             parser.exit(1, 'Go2 SSH check initialization failed: ' + str(error) + '\n')
         camera = None
         try:
-            if args.check_rgbd:
+            if args.check_rgb:
                 from .ssh_camera import SSHCamera
                 camera = (SSHCamera(sensors, config['camera'], sdk)
                           if config['camera'].get('transport') == 'ssh' else D455(sensors, config['camera']))
@@ -57,12 +57,12 @@ def main():
                 paired = sensors.pair(frame) if frame else None
                 print(json.dumps(dict(state=state, pose=asdict(pose) if pose else None,
                                       sdk_status_ready=sdk_status_ready(state, config),
-                                      rgbd_age_s=time.monotonic()-frame.sampled_monotonic if frame else None,
-                                      rgbd_sequence=getattr(camera, 'sequence', None),
+                                      rgb_age_s=time.monotonic()-frame.sampled_monotonic if frame else None,
+                                      rgb_sequence=getattr(camera, 'sequence', None),
                                       pose_pair_ready=paired is not None,
                                       pose_pair_max_error_s=paired[2] if paired else None,
                                       camera_error=sensors.error,
-                                      remote_ready=sdk.remote_ready(), control_ready=sdk.control_ready(), error=sdk.fault), allow_nan=False), flush=True)
+                                      control_ready=sdk.control_ready(), error=sdk.fault), allow_nan=False), flush=True)
                 if sdk.fault or sensors.error:
                     raise RuntimeError(sdk.fault or sensors.error)
                 time.sleep(config['period_s'])

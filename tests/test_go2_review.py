@@ -80,7 +80,7 @@ class ReviewTests(unittest.TestCase):
             places.listing()
             places.listing()
             self.assertEqual(derive.call_count, 1)
-            places.append(Pose(1., 0, 0, 2., 'odom'))
+            places.append(Pose(2., 0, 0, 2., 'odom'))
             places.annotate(places.path[-1], 'Shelf')
             graph = places.graph(places.snapshot()[0])
             self.assertEqual(len(graph['nodes']), 2)
@@ -90,7 +90,7 @@ class ReviewTests(unittest.TestCase):
 
     def test_place_pages_keep_every_id_resolvable(self):
         cfg = config()
-        cfg['odometry_max_speed_mps'] = 10
+        cfg['place_snap_radius_m'] = .5
         cfg['max_age_s'] = 5
         places = Places(cfg)
         places.begin(Pose(0, 0, 0, 1., 'odom'))
@@ -105,22 +105,26 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(len(ids), first['places_total'])
         self.assertEqual(places.plan(ids[-1])['went_to_place'], ids[-1])
 
-    def test_removed_camera_switch_is_rejected_and_turn_watchdog_is_required(self):
+    def test_removed_constraints_are_rejected_and_action_timeout_is_required(self):
         cfg = config()
         cfg['camera_enabled'] = False
         with self.assertRaisesRegex(ValueError, 'camera_enabled'):
             validate_config(cfg)
         cfg.pop('camera_enabled')
-        cfg.pop('turn_no_progress_timeout_s')
+        cfg['turn_no_progress_timeout_s'] = 8.
         with self.assertRaisesRegex(ValueError, 'turn_no_progress_timeout_s'):
+            validate_config(cfg)
+        cfg.pop('turn_no_progress_timeout_s')
+        cfg.pop('action_timeout_s')
+        with self.assertRaisesRegex(ValueError, 'action_timeout_s'):
             validate_config(cfg)
 
     def test_tool_budget_tracks_config_and_accepts_vla_above_old_cap(self):
         cfg = config()
-        cfg['vla_call_timeout_s'] = 500
+        cfg['action_timeout_s'] = 500
         validate_config(cfg)
         first = tool_timeout_s(cfg)
-        cfg['vla_call_timeout_s'] += 100
+        cfg['action_timeout_s'] += 100
         self.assertGreaterEqual(tool_timeout_s(cfg), first+100)
         cfg['vla_enabled'] = False
         for key in list(cfg):
@@ -128,10 +132,10 @@ class ReviewTests(unittest.TestCase):
                 del cfg[key]
         validate_config(cfg)
 
-    def test_feedback_recovery_has_separate_short_deadline(self):
+    def test_feedback_recovery_uses_shared_frame_wait_deadline(self):
         cfg = config()
         cfg.update(period_s=.001, stop_hold_s=.003, stop_timeout_s=.03,
-                   action_timeout_s=5., feedback_recovery_timeout_s=.04)
+                   action_timeout_s=5., frame_timeout_s=.04)
         sensors = Sensors()
         sensors.pose = Pose(0, 0, 0, time.monotonic(), 'odom')
         sdk = FakeSDK(sensors)

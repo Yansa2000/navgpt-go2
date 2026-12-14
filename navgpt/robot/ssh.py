@@ -10,10 +10,8 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import deque
-from types import SimpleNamespace
 
-from .avoidance import MAX_LATERAL_SPEED_MPS, MoveError
+from .avoidance import MoveError
 from .go2 import SDK
 from .policy import move_timeout_s, stop_rpc_timeout_s, bounded_lock, avoidance_startup_timeout_s
 
@@ -185,36 +183,18 @@ class SSHSDK(SDK):
         self.control_available = False
         self.control_received = None
         self.session = self.clock_session = self.pose_process = None
-        self.capture_session = None
-        self.capture_error = None
-        self.capture_lock = threading.Lock()
-        self.capture_samples = deque(maxlen=2048)
-        self.capture_sequence = 0
-        self.last_move_transport = None
         self.pose_thread = self.sync_thread = None
         self.control_directory = None
         self.camera_control_path = None
         remote_options = dict(read_only=read_only, check_only=check_only,
                               deadman_s=self.options.get('deadman_s', .5),
                               network_interface=config['network_interface'],
-                              require_remote_feedback=config.get('require_remote_feedback', True),
-                              key_mask=config['remote_takeover_key_mask'],
-                              deadzone=config['remote_axis_deadzone'],
-                              remote_max_age_s=config['remote_max_age_s'],
-                              remote_topic=config['remote_topic'],
-                              max_velocity_mps=config['max_velocity_mps'],
-                              max_lateral_velocity_mps=config.get('max_lateral_velocity_mps', MAX_LATERAL_SPEED_MPS),
-                              max_yaw_rps=config['max_yaw_rps'], rpc_timeout_s=config['rpc_timeout_s'])
+                              velocity_limits=config['velocity_limits'], rpc_timeout_s=config['rpc_timeout_s'])
         directory = Path(__file__).parent
         source = (directory / 'avoidance.py').read_text() + '\n' + (directory / 'ssh_remote.py').read_text()
         command = 'exec ' + remote_path(self.options.get('python', '/usr/bin/python3'))
         command += ' -u -c ' + shlex.quote(source) + ' '
         clock_command = command + shlex.quote(json.dumps(dict(read_only=True)))
-        capture_source = Path(__file__).with_name('ssh_capture.py').read_text()
-        capture_command = (
-            'exec ' + remote_path(self.options.get('python', '/usr/bin/python3'))
-            + ' -u -c ' + shlex.quote(capture_source) + ' '
-            + shlex.join([config['network_interface'], '0', '0.02', config['remote_topic']]))
         command += shlex.quote(json.dumps(remote_options))
         if not read_only:
             setup = self.options.get('sdk_setup', [])
@@ -224,7 +204,6 @@ class SSHSDK(SDK):
                 setup_command = (f'if [ ! -r {script} ] || ! . {script} >/dev/null; then '
                                  f'printf "%s\\n" {shlex.quote(failure)}; exit 1; fi; ')
                 command = setup_command + command
-                capture_command = setup_command + capture_command
         try:
             self.control_directory = tempfile.TemporaryDirectory(prefix='navgpt-go2-ssh-')
             self.options['control_path'] = str(Path(self.control_directory.name) / 'control')
@@ -249,11 +228,6 @@ class SSHSDK(SDK):
             self.sync_thread = threading.Thread(target=self._synchronize, daemon=True)
             self.pose_thread.start()
             self.sync_thread.start()
-            if not read_only and not check_only and config.get('turn_diagnostics', False):
-                try:
-                    self.capture_session = Session(self.options, capture_command, self._capture_event)
-                except OSError as error:
-                    self.capture_error = str(error)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             self.close()
             raise RuntimeError(
@@ -276,7 +250,7 @@ class SSHSDK(SDK):
         authenticate(self.options, arguments)
 
     def camera_ssh_options(self):
-        # Keep bulk RGB-D data off the TCP connection carrying motion and clock feedback.
+        # Keep bulk RGB data off the TCP connection carrying motion and clock feedback.
         if self.camera_control_path is None:
             path = str(Path(self.control_directory.name) / 'camera')
             self._open_master(path)
@@ -341,8 +315,6 @@ class SSHSDK(SDK):
             # The onboard watchdog revoked motion. Pose and velocity arrive on an
             # independent stream and may still verify the physical stop.
             self.control_fault = self.control_fault or reason
-        elif message['event'] == 'remote_error':
-            self.remote_error = message['reason']
         elif message['event'] == 'rearmed':
             self.takeover_reason = None
             self.takeover.clear()
@@ -355,39 +327,6 @@ class SSHSDK(SDK):
             offset, _ = self._clock_bounds(message['local_received'])
             self.control_received = (message['remote_monotonic_s'] + offset
                                      if offset is not None else None)
-        elif message['event'] == 'wireless':
-            axes = message['axes']
-            if axes is None or message['takeover']:
-                self._remote(SimpleNamespace(lx=1., ly=0., rx=0., ry=0., keys=65535))
-                return
-            self._remote(SimpleNamespace(**dict(zip(('lx', 'ly', 'rx', 'ry'), axes)), keys=message['keys']))
-            offset, _ = self._clock_bounds(message['local_received'])
-            self.remote_received = (message['remote_monotonic_s'] + offset
-                                    if offset is not None else None)
-
-    def _capture_event(self, message):
-        self.record_capture({key: value for key, value in message.items() if key != 'event'})
-
-    def record_capture(self, sample):
-        if not self.cfg.get('turn_diagnostics', False):
-            return
-        with self.capture_lock:
-            self.capture_sequence += 1
-            self.capture_samples.append(dict(sample, sequence=self.capture_sequence))
-
-    def capture_since(self, cursor):
-        session = self.capture_session
-        with self.capture_lock:
-            if cursor is None:
-                cursor = self.capture_sequence
-            first = self.capture_sequence - len(self.capture_samples) + 1
-            return dict(
-                next_cursor=self.capture_sequence, dropped=max(0, first - cursor - 1),
-                ready=session is not None and session.ready and session.failure is None,
-                error=self.capture_error or (session.failure if session else None),
-                samples=[sample for sample in self.capture_samples if sample['sequence'] > cursor],
-            )
-
     def _read_pose(self):
         try:
             for line in self.pose_process.stdout:
@@ -458,7 +397,6 @@ class SSHSDK(SDK):
         return self.move(vx, yaw, vy=vy, deadline=deadline)
 
     def move(self, vx, yaw, *, vy=0., deadline=None):
-        self.last_move_transport = None
         if self.check_only:
             raise RuntimeError('SSH diagnostic session cannot send control')
         reason = self.control_unavailable_reason()
@@ -477,12 +415,6 @@ class SSHSDK(SDK):
         expires = requested + timeout - offset - error
         sent, reply = self.session.request('move', timeout, vx=vx, yaw=yaw, vy=vy,
                                            expires_remote=expires)
-        self.last_move_transport = dict(
-            before_ssh_send_s=sent - requested,
-            ssh_round_trip_s=reply['local_received'] - sent,
-            onboard_move_s=reply.get('onboard_move_s'))
-        if self.cfg.get('turn_diagnostics', False):
-            self.last_move_transport['onboard_started_monotonic_s'] = reply.get('onboard_started_monotonic_s')
         if reply['code'] != 0:
             raise MoveError(reply['code'], 'Onboard avoidance move failed: ' + str(reply))
         return reply['code']
@@ -501,9 +433,6 @@ class SSHSDK(SDK):
         if reply['code'] != 0:
             raise RuntimeError(reply['error'])
 
-    def remote_ready(self):
-        return not self.read_only and super().remote_ready()
-
     def control_unavailable_reason(self):
         if self.read_only:
             return 'SSH read-only session cannot send control'
@@ -516,9 +445,9 @@ class SSHSDK(SDK):
         if received is None:
             return 'SSH onboard control status unavailable'
         age = time.monotonic() - received
-        if not 0 <= age <= self.cfg['remote_max_age_s']:
+        if not 0 <= age <= self.cfg['max_age_s']:
             return (f'SSH onboard control status stale or invalid: age={age:.3f}s, '
-                    f'limit={self.cfg["remote_max_age_s"]:g}s')
+                    f'limit={self.cfg["max_age_s"]:g}s')
         if not self.control_available:
             return 'SSH onboard controller has disabled motion'
         return None
@@ -529,8 +458,6 @@ class SSHSDK(SDK):
             self.session.close()
         if self.clock_session and self.clock_session is not self.session:
             self.clock_session.close()
-        if self.capture_session:
-            self.capture_session.close()
         if self.pose_process:
             try:
                 self.pose_process.stdin.close()

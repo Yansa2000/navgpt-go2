@@ -74,7 +74,8 @@ class PlacesGapTests(unittest.TestCase):
         places = Places(cfg)
         places.begin(Pose(0, 0, 0, 1., 'odom', source='sdk'))
         places.append(Pose(.01, 0, 0, 2., 'odom', source='sdk'))
-        self.assertEqual(places.plan(0)['went_to_place'], 0)
+        with self.assertRaisesRegex(ValueError, 'odometry gap'):
+            places.plan(0)
 
         places.append(Pose(.5, 0, 0, 3., 'odom', source='sdk'))
         places.require_valid()
@@ -88,9 +89,8 @@ class PlaceToolsTests(unittest.TestCase):
         self.cfg=config()
         self.cfg.update(period_s=.002,stop_hold_s=.005,stop_timeout_s=.2,max_age_s=.5,
                         frame_timeout_s=.3,position_tolerance_m=.012,yaw_tolerance_rad=.03,
-                        max_velocity_mps=1.,max_yaw_rps=4.,rotation_clearance_confirmed=True,
-                        odometry_max_speed_mps=20.,odometry_max_yaw_rps=50.,
-                        action_timeout_s=12.,heartbeat_timeout_s=60.,place_spacing_m=.08,place_snap_frac=.4)
+                        velocity_limits=dict(forward_mps=[-.3,1.],lateral_mps=[-.15,.15],yaw_rps=[-4.,4.]),
+                        action_timeout_s=12.,heartbeat_timeout_s=60.,place_snap_radius_m=.08)
         self.sensors=Sensors(self.cfg)
         self.sdk=FeedbackSDK(self.sensors,speed_factor=8.)
         self.addCleanup(self.sdk.close)
@@ -114,7 +114,7 @@ class PlaceToolsTests(unittest.TestCase):
     def test_place_list_is_only_returned_by_observe_node(self):
         robot = self.robot
         for name, inputs in (
-                ('planner_observation', {}),
+                ('observe_forward', {}),
                 ('annotate_node', {'name': 'Start'}),
                 ('navigate_relative', {'turn_deg': 0, 'distance_m': .3})):
             out = robot.call('go2__' + name, dict(task_id='task', **inputs))
@@ -127,7 +127,7 @@ class PlaceToolsTests(unittest.TestCase):
         self.assertEqual(robot.places.plan('Start')['goal'], [0, 0])
 
     def test_current_anchor_is_distinct_from_graph_node_and_recall_is_read_only(self):
-        original=self.call('planner_observation')
+        original=self.call('observe_forward')
         with patch.object(self.sdk,'stop',wraps=self.sdk.stop) as stop:
             labeled=self.call('annotate_node',name='Origin',caption='door',clause=2)
             stop.assert_not_called()
@@ -219,10 +219,11 @@ class PlaceToolsTests(unittest.TestCase):
         self.sdk.stop()
         self.assertGreater(len(original.path), before)
         self.assertIsNone(original.error)
-        self.robot.call('go2__resume_task', dict(task_id='task', new_task_id='next'))
+        self.call('manual_takeover', source='operator', active=False)
         self.assertIs(self.robot.places, original)
-        back = self.robot.call('go2__navigate_to_node', dict(task_id='next', target='Original start'))
-        self.assertTrue(back['arrived'], back)
+        self.assertTrue(self.call('task_state')['takeover_finished'])
+        with self.assertRaisesRegex(RuntimeError, 'manual takeover ends'):
+            self.robot.call('go2__resume_task', dict(task_id='task', new_task_id='next'))
 
     def test_resume_rejects_changed_odometry_reference_without_replacing_map(self):
         self.call('annotate_node', name='Original start')
@@ -245,7 +246,8 @@ class PlaceToolsTests(unittest.TestCase):
             out = self.c.follow_path(lambda: dict(points=points, goal=points[-1]))
         self.assertTrue(out['arrived'], out)
         self.assertEqual(segment.call_count, 1)
-        self.assertEqual(segment.call_args.kwargs['path_points'], points)
+        self.assertEqual(segment.call_args.args[1], .5)
+        self.assertNotIn('path_points', segment.call_args.kwargs)
 
     def test_reverse_requires_covered_route_and_rejects_turns(self):
         before = len(self.sdk.moves)
@@ -282,11 +284,11 @@ class PlaceToolsTests(unittest.TestCase):
         self.assertEqual(before,len(self.sdk.moves))
         with self.assertRaises(ValueError): self.call('annotate_node',name='   ')
 
-    def test_return_route_ignores_geometric_obstacle_depth(self):
+    def test_return_route_requires_only_rgb(self):
         self.call('annotate_node',name='Start')
         self.move(0,.15)
         with self.sensors.lock:
-            self.sensors.frame=replace(self.sensors.frame,depth=np.full((12,16),.4))
+            self.assertFalse(hasattr(self.sensors.frame, 'depth'))
         count=len(self.robot.places.path)
         out=self.call('navigate_to_node',target=0)
         self.assertEqual(out['status'],'succeeded',out)
@@ -307,7 +309,7 @@ class PlaceToolsTests(unittest.TestCase):
         self.assertLessEqual(out['position_error_m'], .5)
         self.assertEqual(out['arrival_tolerance_m'], .5)
         self.assertEqual(len(self.sdk.moves), before)
-        observed = self.call('planner_observation')
+        observed = self.call('observe_forward')
         self.assertTrue(observed['at_start'])
         self.assertEqual(observed['start_arrival_tolerance_m'], .5)
 
@@ -375,7 +377,7 @@ class PlaceToolsTests(unittest.TestCase):
         self.assertTrue(self.c.locked)
 
     def test_invalidated_odometry_leaves_place_images_readable(self):
-        image=self.call('planner_observation')
+        image=self.call('observe_forward')
         self.call('annotate_node',name='Start')
         self.sensors.invalidate_pose()
         with patch.object(self.sensors,'fresh',side_effect=AssertionError('historical read')):

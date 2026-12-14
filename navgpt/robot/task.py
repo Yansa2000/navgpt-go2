@@ -32,12 +32,12 @@ def call(cfg, fn, inputs=None):
     return response.json()['outputs']
 
 
-def require_rgbd(cfg):
+def require_rgb(cfg):
     reply = requests.get(cfg.env_url.rstrip('/') + '/health', timeout=10, proxies=DIRECT)
     reply.raise_for_status()
     health = reply.json()
-    if not health.get('rgbd_ready'):
-        raise RuntimeError('RGB-D must be ready before accepting an instruction: ' + str(health.get('sensor_error')))
+    if not health.get('rgb_ready'):
+        raise RuntimeError('RGB must be ready before accepting an instruction: ' + str(health.get('sensor_error')))
 
 
 async def wait_for_instruction(path):
@@ -63,12 +63,12 @@ def preflight(cfg, *, allow_takeover=False):
                 raise ValueError('Go2 hardware configuration mismatch; restart the service with this config')
             unavailable = any(health.get(key) for key in
                               ('locked', 'ended', 'cancelled', 'task_claimed', 'sdk_error', 'takeover_reason'))
-            if health.get('rgbd_ready') or unavailable or not health.get(
-                    'rgbd_retryable', health.get('sensor_error') == 'RGB-D unavailable or stale'):
+            if health.get('rgb_ready') or unavailable or not health.get(
+                    'rgb_retryable', health.get('sensor_error') == 'RGB unavailable or stale'):
                 break
             now = time.monotonic()
             if deadline is None:
-                deadline = now + health.get('rgbd_wait_timeout_s', 5.0)
+                deadline = now + health.get('rgb_wait_timeout_s', 5.0)
             interval = .2
             if deadline - now <= interval:
                 break
@@ -76,24 +76,23 @@ def preflight(cfg, *, allow_takeover=False):
             timeout = max(.001, deadline - time.monotonic())
         if cfg.shard is not None:
             raise ValueError('Go2 cannot run sharded tasks')
-        control_key = 'control_ready' if 'control_ready' in health else 'remote_ready'
+        control_key = 'control_ready'
         paused = (allow_takeover and bool(health.get('takeover_reason'))
                   and not health.get('task_claimed') and not health.get('ended')
                   and not health.get('sdk_error')
                   and health.get('control_error') in (None, health['takeover_reason']))
         errors = {
-            'rgbd_ready': health.get('sensor_error'),
+            'rgb_ready': health.get('sensor_error'),
             'sdk_ready': health.get('sdk_error') or health.get('sensor_error'),
             control_key: (health.get('control_error') or health.get('takeover_reason')
-                          or health.get('sdk_error')
-                          or (health.get('remote_error') if health.get('require_remote_feedback', True) else None)),
+                          or health.get('sdk_error')),
         }
         for key, reason in errors.items():
             if key == control_key and paused:
                 continue
             if not health.get(key):
-                if key == 'rgbd_ready' and health.get('rgbd_last_rejection'):
-                    rejection = health['rgbd_last_rejection']
+                if key == 'rgb_ready' and health.get('rgb_last_rejection'):
+                    rejection = health['rgb_last_rejection']
                     reason = f'{reason}. {rejection}' if reason else rejection
                 detail = f': {reason}' if reason else ''
                 raise ValueError(f'Go2 {key} is false{detail}')
@@ -135,6 +134,15 @@ def preflight(cfg, *, allow_takeover=False):
         raise PreflightError('Go2 preflight: ' + str(exc)) from exc
 
 
+async def wait_for_takeover_end(cfg, task_id):
+    """Wait for neutral controls without resuming autonomous motion."""
+    while True:
+        state = await asyncio.to_thread(call, cfg, 'task_state', {'task_id': task_id})
+        if state.get('takeover_finished'):
+            return state
+        await asyncio.sleep(cfg.go2_status_poll_interval_s)
+
+
 async def run(adapter, cfg):
     from navgpt.planner.runner import EpisodeContext, mcp_env_for
     from .evaluation import EvaluationSink
@@ -144,7 +152,7 @@ async def run(adapter, cfg):
     from navgpt.planner.go2view import instruction_path, interrupt_path
     waiting = cfg.go2_wait_for_instruction
     submitted = dict(submitted_at=time.time(), submitted_monotonic=time.perf_counter())
-    # RGB-D and service readiness are checked before exposing instruction input.
+    # RGB and service readiness are checked before exposing instruction input.
     report = await asyncio.to_thread(preflight, cfg, allow_takeover=True)
     adapter.prepare(cfg)
     task_id = uuid.uuid4().hex
@@ -178,36 +186,17 @@ async def run(adapter, cfg):
         claimed = await asyncio.to_thread(call, cfg, 'begin_task',
                                           {'task_id': robot_task_id, 'accept_takeover': True})
         if claimed.get('takeover_reason'):
-            while True:
-                next_id = uuid.uuid4().hex
-                try:
-                    await asyncio.to_thread(call, cfg, 'resume_task',
-                                            {'task_id': robot_task_id, 'new_task_id': next_id})
-                except requests.HTTPError as exc:
-                    if not waiting or exc.response is None or exc.response.status_code != 503:
-                        raise
-                    await asyncio.to_thread(require_rgbd, cfg)
-                    meta.update(awaiting_instruction=True,
-                                instruction_round=meta.get('instruction_round', 0) + 1,
-                                takeover_reason=claimed['takeover_reason'],
-                                resume_error=exc.response.json().get('error', str(exc)),
-                                resume_instruction=cfg.robot_instruction)
-                    atomic_write(root / 'task.json', json.dumps(meta).encode())
-                    submitted = await wait_for_instruction(instruction_path(root, meta))
-                    if submitted.get('finish'):
-                        result = dict(platform='go2', task_id=task_id, instruction=cfg.robot_instruction,
-                                      status='cancelled', takeover_reason=claimed['takeover_reason'])
-                        atomic_write(root / 'result.json', json.dumps(result).encode())
-                        sink.close()
-                        return result
-                    cfg = replace(cfg, robot_instruction=submitted['instruction'])
-                else:
-                    robot_task_id = next_id
-                    meta.update(instruction=cfg.robot_instruction, awaiting_instruction=False,
-                                takeover_reason=None, resume_error=None, resume_instruction=None)
-                    meta['initial_instruction'] = cfg.robot_instruction
-                    atomic_write(root / 'task.json', json.dumps(meta).encode())
-                    break
+            state = await wait_for_takeover_end(cfg, robot_task_id)
+            result = dict(platform='go2', task_id=task_id, instruction=cfg.robot_instruction,
+                          status='cancelled', takeover_reason=claimed['takeover_reason'],
+                          takeover_started_at=state.get('takeover_started_at'),
+                          takeover_finished_at=state.get('takeover_finished_at'))
+            meta.update(awaiting_instruction=False, instruction_running=False, ended=True)
+            atomic_write(root / 'task.json', json.dumps(meta).encode())
+            atomic_write(root / 'result.json', json.dumps(result).encode())
+            sink.emit('manual_takeover_ended', result)
+            sink.close()
+            return result
     except BaseException as exc:
         sink.close()
         if waiting:
@@ -217,8 +206,7 @@ async def run(adapter, cfg):
         raise
 
     from . import monitor
-    capture = monitor.TurnCapture()
-    observer = asyncio.create_task(monitor.record(cfg, root, robot_task_id, capture))
+    observer = asyncio.create_task(monitor.record(cfg, root, robot_task_id))
     result = {'platform': 'go2', 'task_id': task_id, 'instruction': cfg.robot_instruction,
               'preflight': report}
     phase = meta.get('instruction_round', 0)
@@ -227,7 +215,7 @@ async def run(adapter, cfg):
     async def heartbeat(owner):
         while True:
             state = await asyncio.to_thread(call, cfg, 'heartbeat', {'task_id': owner})
-            if state.get('cancelled') and not state.get('ended'):
+            if state.get('takeover_reason') or (state.get('cancelled') and not state.get('ended')):
                 return state
             await asyncio.sleep(3)
 
@@ -244,7 +232,7 @@ async def run(adapter, cfg):
             env['NAVGPT_GO2_ARCHIVE_DIR'] = str(root)
             # All model backends share the same task and tool briefing.
             ctx = EpisodeContext(go2_briefing(cfg.robot_instruction, vla_enabled=cfg.go2_vla_enabled),
-                                 '根据自动提供的最新前向图和位姿开始执行任务。', cfg.model, cfg.max_turns, cfg.max_budget_usd,
+                                 '根据附带的当前前向图和位姿开始任务；需要更新画面时调用 observe_forward。', cfg.model, cfg.max_turns, cfg.max_budget_usd,
                                  dict(cfg.thinking), cfg.effort, list(cfg.betas), env, workdir, cfg.go2_tool_timeout_s)
             ctx.user_messages = ConversationInbox(root, phase, sink, meta)
             meta.update(conversation_enabled=True, awaiting_user=False)
@@ -313,7 +301,7 @@ async def run(adapter, cfg):
                                         stop=stopped)
                 # Preserve each instruction's map snapshot and keyframes before
                 # rotating ownership, including after manual takeover.
-                await monitor.record_once(cfg, root, robot_task_id, capture)
+                await monitor.record_once(cfg, root, robot_task_id)
 
             if not reason:
                 reason = stopped.get('takeover_reason')
@@ -336,15 +324,23 @@ async def run(adapter, cfg):
                             instruction=cfg.robot_instruction, outcome=result.get('outcome'), stop=stopped))
             if reason:
                 sink.emit('manual_takeover', {'text': reason})
-                stopped = None
-                result.setdefault('takeovers', []).append(dict(instruction=cfg.robot_instruction, reason=reason))
-                result.pop('outcome', None)
+                result['status'] = 'cancelled'
+                result['takeover_reason'] = reason
+                meta.update(awaiting_instruction=False, awaiting_user=False, takeover_reason=reason)
+                atomic_write(root / 'task.json', json.dumps(meta).encode())
+                state = await wait_for_takeover_end(cfg, robot_task_id)
+                result['takeover_started_at'] = state.get('takeover_started_at')
+                result['takeover_finished_at'] = state.get('takeover_finished_at')
+                meta['ended'] = True
+                atomic_write(root / 'task.json', json.dumps(meta).encode())
+                sink.emit('manual_takeover_ended', {'text': '人工接管结束，任务结束'})
+                break
 
             resume_error = None
             resume_instruction = None
             while True:
                 phase += 1
-                await asyncio.to_thread(require_rgbd, cfg)
+                await asyncio.to_thread(require_rgb, cfg)
                 meta.update(awaiting_instruction=True, instruction_round=phase,
                             takeover_reason=reason, resume_error=resume_error,
                             resume_instruction=resume_instruction,
@@ -372,7 +368,7 @@ async def run(adapter, cfg):
             result.pop('outcome', None)
             observer.cancel()
             await asyncio.gather(observer, return_exceptions=True)
-            observer = asyncio.create_task(monitor.record(cfg, root, robot_task_id, capture))
+            observer = asyncio.create_task(monitor.record(cfg, root, robot_task_id))
             cfg = replace(cfg, robot_instruction=submitted['instruction'])
             sink.planner_turns = PlannerTurnCounter()
             result['instruction'] = cfg.robot_instruction
@@ -392,7 +388,7 @@ async def run(adapter, cfg):
         sink.finish_instruction(root, result.get('outcome'), result.get('error'), stop=result.get('stop'))
         observer.cancel()
         await asyncio.gather(observer, return_exceptions=True)
-        await monitor.record_once(cfg, root, robot_task_id, capture)
+        await monitor.record_once(cfg, root, robot_task_id)
         for folder in (root, *root.glob('frames-*')):
             for filename in ('camera.jpg', 'latest.jpg'):
                 (folder / filename).unlink(missing_ok=True)
@@ -435,7 +431,7 @@ def launch(settings, args):
                     raise SettingsError('Go2 service exited; see ' + str(directory / 'robot.log'))
                 try:
                     response = requests.get(cfg.env_url.rstrip('/') + '/health', timeout=1, proxies=DIRECT)
-                    if response.ok and response.json().get('rgbd_ready'):
+                    if response.ok and response.json().get('rgb_ready'):
                         break
                 except requests.RequestException:
                     pass

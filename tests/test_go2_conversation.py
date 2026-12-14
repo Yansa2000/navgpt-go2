@@ -12,59 +12,6 @@ from navgpt.planner.runner import EpisodeContext, EventSink
 
 
 class ConversationTests(unittest.TestCase):
-    def test_codex_keeps_same_task_open_until_camera_recovers(self):
-        from navgpt.planner.runtimes.codex import CodexPlannerRuntime
-        from navgpt.planner.runner import expected_tools
-        healthy, prompts = [False], []
-        sink = self.sink
-        def event(method, payload):
-            return SimpleNamespace(method=method, payload=SimpleNamespace(params=payload))
-        class Turn:
-            async def steer(self, blocks):
-                pass
-            async def interrupt(self):
-                pass
-            async def stream(self):
-                if len(prompts) == 1:
-                    asyncio.get_running_loop().call_later(.03, lambda: healthy.__setitem__(0, True))
-                    yield event('item/completed', {'item': {'type': 'agentMessage', 'text': '原地等待画面恢复。'}})
-                else:
-                    sink.last_step_result = {'ended': True, 'episode_over': True}
-                yield event('turn/completed', {'turn': {'status': 'completed'}})
-        class Thread:
-            id = 'same-camera-task'
-            async def turn(self, prompt, **kwargs):
-                prompts.append(prompt)
-                if len(prompts) > 1:
-                    self_outer.assertTrue(healthy[0])
-                return Turn()
-        class Client:
-            def __init__(self, *args):
-                self._client = SimpleNamespace(request=AsyncMock(return_value=SimpleNamespace(
-                    data=[SimpleNamespace(name='env', tools={name: {} for name in expected_tools('go2')})])))
-            async def __aenter__(self): return self
-            async def __aexit__(self, *args): pass
-            async def thread_start(self, **kwargs): return Thread()
-        def capture(_):
-            return (dict(rgb='cG5n', actions=[]) if healthy[0] else
-                    dict(observation_available=False, observation_error='RGB-D stale', actions=[]))
-        self_outer = self
-        ctx = EpisodeContext('system', '开始', 'test', None, None, {}, None, [],
-                             {'NAVGPT_CONDITION': 'go2', 'NAVGPT_GO2_ASYNC_ACTIONS': '1',
-                              'NAVGPT_GO2_OBSERVATION_HZ': '100'}, self.root, 30, self.inbox)
-        async def exercise():
-            with patch('openai_codex.AsyncCodex', Client), \
-                 patch('navgpt.planner.runtimes.codex.runtime_config', return_value={'features': {}}), \
-                 patch('navgpt.planner.observations._capture', side_effect=capture), \
-                 patch('navgpt.planner.observations.confirm_wait_stop', new_callable=AsyncMock) as stop:
-                result = await asyncio.wait_for(CodexPlannerRuntime().run(ctx, sink), 3)
-                stop.assert_awaited_once()
-                return result
-        result = asyncio.run(exercise())
-        self.assertIsNone(result.error)
-        self.assertEqual(len(prompts), 2)
-        self.assertEqual(len(prompts[0]), 1)
-        self.assertEqual(len(prompts[1]), 2)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -193,18 +140,18 @@ class ConversationTests(unittest.TestCase):
         async def exercise():
             with patch('openai_codex.AsyncCodex', Client), \
                     patch('navgpt.planner.runtimes.codex.runtime_config', return_value={'features': {}}), \
-                    patch('navgpt.planner.observations._capture', return_value={'rgb': 'cG5n', 'historical': False, 'pose': {'x': 0}}), \
-                    patch('navgpt.planner.observations.confirm_wait_stop', new=AsyncMock()):
+                    patch('navgpt.planner.motion_status._observation', return_value={'rgb': 'cG5n', 'historical': False, 'pose': {'x': 0}}), \
+                    patch('navgpt.planner.motion_status.confirm_wait_stop', new=AsyncMock()):
                 return await asyncio.wait_for(CodexPlannerRuntime().run(ctx, self.sink), 3)
         outcome = asyncio.run(exercise())
         self.assertIsNone(outcome.error)
         self.assertEqual(len([e for e in events if e[0] == 'thread']), 1)
         turns = [e[1] for e in events if e[0] == 'turn']
         self.assertEqual([prompt[0].text.split('\n')[0] for prompt in turns], ['开始', '等我确认，现在继续'])
-        self.assertTrue(all(prompt[1].url.startswith('data:image/png;base64,') for prompt in turns))
+        self.assertTrue(all(len(prompt)==2 for prompt in turns))
         steering = [e[1] for e in events if e[0] == 'steer']
         self.assertTrue(any(prompt[0].text.startswith('先不要移动') for prompt in steering))
-        self.assertTrue(all(prompt[1].url.startswith('data:image/png;base64,') for prompt in steering))
+        self.assertTrue(all(len(prompt)==2 for prompt in steering))
         self.assertIsNone(self.inbox.poll())
 
     def test_claude_keeps_client_open_for_question_and_answer(self):
@@ -284,8 +231,8 @@ class ConversationTests(unittest.TestCase):
                             message['tool_calls'] = [dict(id='old', type='function', function=dict(
                                 name='navigate_relative', arguments='{"turn_deg":0,"distance_m":1}'))]
                     elif len(requests) == 2:
-                        self.assertTrue(any(m.get('content') == '取消任务' for m in body['messages']))
-                        self.assertEqual(body['messages'][-1]['content'][1]['type'], 'image_url')
+                        self.assertTrue(body['messages'][-1]['content'][0]['text'].startswith('取消任务'))
+                        self.assertEqual(body['messages'][-1]['content'][1]['type'],'image_url')
                         self.assertTrue(any(m.get('role') == 'assistant' for m in body['messages']))
                         message = dict(role='assistant', content='好的，停止任务。', tool_calls=[dict(
                             id='stop', type='function', function=dict(name='terminate_episode', arguments='{}'))])
@@ -307,12 +254,13 @@ class ConversationTests(unittest.TestCase):
                     with patch('mcp.ClientSession', Session), patch('mcp.client.stdio.stdio_client', stdio), \
                             patch.object(runtime, 'expected_tools', return_value=['navigate_relative', 'terminate_episode']), \
                             patch.object(runtime.httpx, 'AsyncClient', side_effect=create_client), \
-                            patch('navgpt.planner.observations._capture', return_value={'rgb': 'cG5n', 'historical': False}), \
-                            patch('navgpt.planner.observations.confirm_wait_stop', new=AsyncMock()):
+                            patch('navgpt.planner.motion_status._observation', return_value={'rgb': 'cG5n', 'historical': False}), \
+                            patch('navgpt.planner.motion_status.confirm_wait_stop', new=AsyncMock()):
                         return await asyncio.wait_for(adapter.run(ctx, self.sink), 3)
                 outcome = asyncio.run(exercise())
                 self.assertIsNone(outcome.error)
                 self.assertEqual(actions, ['terminate_episode'])
                 self.assertEqual(len(requests), 3)
-                self.assertEqual(requests[0]['messages'][-1]['content'][1]['type'], 'image_url')
+                self.assertTrue(requests[0]['messages'][-1]['content'][0]['text'].startswith('开始'))
+                self.assertEqual(requests[0]['messages'][-1]['content'][1]['type'],'image_url')
                 self.assertIsNone(inbox.poll())

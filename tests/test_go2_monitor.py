@@ -122,9 +122,6 @@ class MonitorTests(unittest.TestCase):
             self.assertIsNone(invalid['places'][0]['route'])
 
     def test_http_is_read_only_and_rejects_wrong_task(self):
-        self.controller.cfg['turn_diagnostics'] = True
-        self.robot.turn_capture_start = 5
-        self.sdk.capture_since = Mock(return_value=dict(next_cursor=6, samples=[dict(kind='state')]))
         keyframe = Path(self.robot.evidence_directory.name) / '0.png'
         Image.new('RGB', (2, 2)).save(keyframe)
         self.robot.evidence[0] = dict(location=keyframe)
@@ -145,48 +142,7 @@ class MonitorTests(unittest.TestCase):
             with self.assertRaises(HTTPError) as missing:
                 urlopen(base+'/monitor/keyframe?task_id=wrong&observation_id=0')
             self.assertEqual(missing.exception.code, 404)
-            with urlopen(base+'/monitor?task_id=task1&image=0&turn_cursor=0') as r:
-                self.assertEqual(json.load(r)['turn_capture']['next_cursor'], 6)
-            self.sdk.capture_since.assert_called_once_with(5)
             with self.assertRaises(HTTPError) as error:urlopen(base+'/monitor?task_id=wrong')
             self.assertEqual(error.exception.code,409)
         finally:
             server.shutdown();server.server_close();thread.join()
-
-    def test_recorder_preserves_turn_samples_and_failure(self):
-        cfg = SimpleNamespace(env_url='http://unused', live=False)
-        state = {
-            'task_id': 'task1', 'motion_active': True,
-            'last_move': {'vyaw': .2, 'turn_diagnostics': {'rotated_rad': .1}},
-            'turn_diagnostics_status': {'sdk_error': None},
-        }
-        failure = dict(state, motion_active=False, last_move=None,
-                       sensor_error='feedback timeout', turn_diagnostics_status={'sdk_error': 'feedback timeout'})
-        responses = [SimpleNamespace(raise_for_status=lambda: None, json=lambda payload=payload: dict(payload))
-                     for payload in (state, failure)]
-        requests = SimpleNamespace(get=Mock(side_effect=responses))
-        with tempfile.TemporaryDirectory() as directory, patch.object(monitor, 'requests', requests):
-            root = Path(directory)
-            for _ in responses:
-                asyncio.run(monitor.record_once(cfg, root, 'task1'))
-            samples = [json.loads(line) for line in (root / 'turn_diagnostics.jsonl').read_text().splitlines()]
-        self.assertEqual(samples[0]['last_move']['vyaw'], .2)
-        self.assertEqual(samples[1]['sensor_error'], 'feedback timeout')
-
-    def test_recorder_persists_diagnostic_batches_and_resumes_from_cursors(self):
-        cfg = SimpleNamespace(env_url='http://unused', live=False)
-        batch = dict(next_cursor=12, dropped=0, error=None,
-                     samples=[dict(kind='sport_request', api_id=1008), dict(kind='move', vyaw=.3)])
-        empty = dict(batch, samples=[])
-        responses = [SimpleNamespace(raise_for_status=lambda: None,
-                                     json=lambda data=data: dict(task_id='task1', turn_capture=data))
-                     for data in (batch, empty)]
-        requests = SimpleNamespace(get=Mock(side_effect=responses))
-        with tempfile.TemporaryDirectory() as directory, patch.object(monitor, 'requests', requests):
-            root = Path(directory)
-            capture = monitor.TurnCapture()
-            asyncio.run(monitor.record_once(cfg, root, 'task1', capture))
-            asyncio.run(monitor.record_once(cfg, root, 'task1', capture))
-            rows = [json.loads(line) for line in (root / 'turn_capture.jsonl').read_text().splitlines()]
-        self.assertEqual(rows, [batch])
-        self.assertEqual(requests.get.call_args_list[1].kwargs['params']['turn_cursor'], 12)
